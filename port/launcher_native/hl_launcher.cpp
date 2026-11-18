@@ -836,13 +836,14 @@ struct Art {
     std::map<std::string, Image> caption, level_name;
     // the start splash (Android): the logo cut out of the menu picture, and
     // Hercules on Pegasus from the flying level's sprites (SD1/S1.48)
-    Image logo, rider;
-    std::vector<Image> pegasus;
+    Image logo, logo_shadow;
+    std::vector<Image> pegasus, rider;
 };
 
 // "Disney's Hercules" out of TI/TME (the menu picture paints it onto the
 // wall): its saturated, bright pixels, small specks (the wall's own coloured
-// spots) dropped, grown by one pixel for the dark outline.
+// spots) dropped. No outline (the wall around the letters made a dark frame);
+// logo_shadow() gives it a soft shadow instead.
 Image cut_logo(const Image& menu) {
     if (menu.w < 270 || menu.h < 94) return {};
     const int X0 = 50, Y0 = 2, w = 220, h = 92;
@@ -877,16 +878,42 @@ Image cut_logo(const Image& menu) {
         if (part.size() < 40 || (maxx < 45 && maxy < 30)) for (int c : part) m[c] = 0;
     }
     for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-            bool on = false;
-            for (int dy = -1; dy <= 1 && !on; ++dy)
-                for (int dx = -1; dx <= 1 && !on; ++dx) {
-                    const int nx = x + dx, ny = y + dy;
-                    on = nx >= 0 && ny >= 0 && nx < w && ny < h && m[size_t(ny) * w + nx];
-                }
-            out.at(x, y)[3] = on ? 255 : 0;
-        }
+        for (int x = 0; x < w; ++x) out.at(x, y)[3] = m[size_t(y) * w + x] ? 255 : 0;
     return out.crop_alpha();
+}
+
+// A soft dark-brown shadow of an image's shape, 4 px larger on every side
+// (draw it 4 px up-left of the image, plus the offset): the alpha grown by a
+// pixel and box-blurred twice.
+Image logo_shadow(const Image& logo) {
+    if (logo.empty()) return {};
+    const int P = 4, w = logo.w + 2 * P, h = logo.h + 2 * P;
+    std::vector<float> a(size_t(w) * h, 0), b(a.size());
+    for (int y = 0; y < logo.h; ++y)
+        for (int x = 0; x < logo.w; ++x)
+            if (logo.at(x, y)[3])
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx) a[size_t(y + P + dy) * w + x + P + dx] = 1;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                float s = 0; int n = 0;
+                for (int k = -2; k <= 2; ++k) if (x + k >= 0 && x + k < w) { s += a[size_t(y) * w + x + k]; ++n; }
+                b[size_t(y) * w + x] = s / n;
+            }
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                float s = 0; int n = 0;
+                for (int k = -2; k <= 2; ++k) if (y + k >= 0 && y + k < h) { s += b[size_t(y + k) * w + x]; ++n; }
+                a[size_t(y) * w + x] = s / n;
+            }
+    }
+    Image out = Image::make(w, h);
+    for (int i = 0; i < w * h; ++i) {
+        uint8_t* p = &out.rgba[size_t(i) * 4];
+        p[0] = 42; p[1] = 14; p[2] = 4; p[3] = uint8_t(std::min(1.0f, a[i]) * 160);
+    }
+    return out;
 }
 
 bool load_art(const Disc& d, const std::string& release, Art& a, std::string* err) {
@@ -929,11 +956,12 @@ bool load_art(const Disc& d, const std::string& release, Art& a, std::string* er
     for (auto [k, n] : names) if (s16.frames.count(n)) a.level_name[k] = s16.frames[n].crop_alpha();
     pic("TI/LSG.0", 0, a.bg["sky"]);                       // Olympus in the clouds (splash)
     a.logo = cut_logo(a.bg["menu"]);
+    a.logo_shadow = logo_shadow(a.logo);
     {
         SpriteFrames peg;
         if (d.read("SD1/S1.48", b) && decode_sprites(b, e1, dist_table, peg, nullptr)) {
             for (int f = 6; f <= 13; ++f) if (peg.frames.count(f)) a.pegasus.push_back(peg.frames[f]);   // wing beats
-            if (peg.frames.count(53)) a.rider = peg.frames[53];                                       // Hercules riding
+            for (int f = 54; f <= 61; ++f) if (peg.frames.count(f)) a.rider.push_back(peg.frames[f]);  // Hercules riding, cape
         }
     }
     if (!d.read("STP/STP1.", b) || !build_font(b, a.font, err, release)) return false;
@@ -2354,10 +2382,14 @@ void SplashScreen::render(App& a) {
     if (!sky.empty() && !a.art.logo.empty()) {
         a.backdrop(sky);
         if (!a.art.pegasus.empty()) {                 // behind the light: drawn before the beams
-            const Image& p = a.art.pegasus[(el / 90) % a.art.pegasus.size()];
-            const float x = -140 + t * (W + 280), y = 196 + 6 * std::sin(float(el) / 260.0f);
-            a.draw(p, std::round(x - p.ax), std::round(y - p.ay));
-            if (!a.art.rider.empty()) a.draw(a.art.rider, std::round(x - a.art.rider.ax), std::round(y - a.art.rider.ay));
+            constexpr float k = 1.5f;                 // a bit larger than in the game
+            const size_t f = (el / 90) % a.art.pegasus.size();
+            const float x = -180 + t * (W + 360), y = 200 + 6 * std::sin(float(el) / 260.0f);
+            auto put = [&](const Image& im) {
+                a.draw(im, std::round(x - im.ax * k), std::round(y - im.ay * k), im.w * k, im.h * k);
+            };
+            put(a.art.pegasus[f]);
+            if (!a.art.rider.empty()) put(a.art.rider[f % a.art.rider.size()]);
         }
         const Image& beams = a.art.bg["beams"];
         if (!beams.empty()) {                         // the title room's light beams, added (black = nothing)
@@ -2369,7 +2401,10 @@ void SplashScreen::render(App& a) {
             SDL_SetTextureBlendMode(bt, SDL_BLENDMODE_BLEND);
         }
         const float s = 1.3f, lw = a.art.logo.w * s, lh = a.art.logo.h * s;
-        a.draw(a.art.logo, std::round((W - lw) / 2), std::round(84 - lh / 2), lw, lh);
+        const float lx = std::round((W - lw) / 2), ly = std::round(84 - lh / 2);
+        const Image& sh = a.art.logo_shadow;
+        a.draw(sh, lx + (2 - 4) * s, ly + (3 - 4) * s, sh.w * s, sh.h * s);
+        a.draw(a.art.logo, lx, ly, lw, lh);
         a.text("RECOMP", W / 2.0f, std::round(84 + lh / 2 + 4), "yellow", "center", 1.3f);
     } else if (!a.art.bg["menu"].empty()) {
         a.backdrop(a.art.bg["menu"]);
