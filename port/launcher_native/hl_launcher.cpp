@@ -834,7 +834,60 @@ struct Art {
     std::map<std::string, Image> fresco;               // "1".."11"
     std::vector<Image> menu, muse_a, muse_b, muse_c, meg;
     std::map<std::string, Image> caption, level_name;
+    // the start splash (Android): the logo cut out of the menu picture, and
+    // Hercules on Pegasus from the flying level's sprites (SD1/S1.48)
+    Image logo, rider;
+    std::vector<Image> pegasus;
 };
+
+// "Disney's Hercules" out of TI/TME (the menu picture paints it onto the
+// wall): its saturated, bright pixels, small specks (the wall's own coloured
+// spots) dropped, grown by one pixel for the dark outline.
+Image cut_logo(const Image& menu) {
+    if (menu.w < 270 || menu.h < 94) return {};
+    const int X0 = 50, Y0 = 2, w = 220, h = 92;
+    Image out = menu.crop(X0, Y0, X0 + w, Y0 + h);
+    std::vector<uint8_t> m(size_t(w) * h, 0);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const uint8_t* p = out.at(x, y);
+            const int mx = std::max({p[0], p[1], p[2]}), mn = std::min({p[0], p[1], p[2]});
+            m[size_t(y) * w + x] = mx > 102 && mx > 0 && (mx - mn) * 100 > 55 * mx;
+        }
+    std::vector<int> comp(size_t(w) * h, -1), stack;
+    for (int i = 0; i < w * h; ++i) {               // 8-connected parts: keep the letters
+        if (!m[i] || comp[i] >= 0) continue;
+        std::vector<int> part;
+        stack = {i};
+        comp[i] = i;
+        int minx = w, miny = h, maxx = 0, maxy = 0;
+        while (!stack.empty()) {
+            const int c = stack.back(); stack.pop_back();
+            part.push_back(c);
+            const int cx = c % w, cy = c / w;
+            minx = std::min(minx, cx); maxx = std::max(maxx, cx); miny = std::min(miny, cy); maxy = std::max(maxy, cy);
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int nx = cx + dx, ny = cy + dy;
+                    if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+                    const int n = ny * w + nx;
+                    if (m[n] && comp[n] < 0) { comp[n] = i; stack.push_back(n); }
+                }
+        }
+        if (part.size() < 40 || (maxx < 45 && maxy < 30)) for (int c : part) m[c] = 0;
+    }
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            bool on = false;
+            for (int dy = -1; dy <= 1 && !on; ++dy)
+                for (int dx = -1; dx <= 1 && !on; ++dx) {
+                    const int nx = x + dx, ny = y + dy;
+                    on = nx >= 0 && ny >= 0 && nx < w && ny < h && m[size_t(ny) * w + nx];
+                }
+            out.at(x, y)[3] = on ? 255 : 0;
+        }
+    return out.crop_alpha();
+}
 
 bool load_art(const Disc& d, const std::string& release, Art& a, std::string* err) {
     const uint32_t dist_table = hl::release(release).dist_table;
@@ -874,6 +927,15 @@ bool load_art(const Disc& d, const std::string& release, Art& a, std::string* er
     const std::pair<const char*, int> names[] = {{"0", 16}, {"1", 17}, {"2", 17}, {"3", 18}, {"5", 19}, {"6", 20},
                                                  {"7", 21}, {"8", 22}, {"9", 23}, {"10", 24}, {"11", 25}};
     for (auto [k, n] : names) if (s16.frames.count(n)) a.level_name[k] = s16.frames[n].crop_alpha();
+    pic("TI/LSG.0", 0, a.bg["sky"]);                       // Olympus in the clouds (splash)
+    a.logo = cut_logo(a.bg["menu"]);
+    {
+        SpriteFrames peg;
+        if (d.read("SD1/S1.48", b) && decode_sprites(b, e1, dist_table, peg, nullptr)) {
+            for (int f = 6; f <= 13; ++f) if (peg.frames.count(f)) a.pegasus.push_back(peg.frames[f]);   // wing beats
+            if (peg.frames.count(53)) a.rider = peg.frames[53];                                       // Hercules riding
+        }
+    }
     if (!d.read("STP/STP1.", b) || !build_font(b, a.font, err, release)) return false;
     return true;
 }
@@ -2280,22 +2342,47 @@ void ConsentScreen::render(App& a) {
     }
 }
 void SplashScreen::render(App& a) {
-    constexpr uint64_t kShow = 2200, kFade = 300;
+    // 7 s (or until a tap / key): Olympus in the clouds, Hercules on Pegasus
+    // flying left to right behind the light beams, the logo large in the
+    // middle and RECOMP below it. All of it from the player's disc.
+    constexpr uint64_t kShow = 7000, kFade = 400;
     if (!start) start = SDL_GetTicks();
     const uint64_t el = SDL_GetTicks() - start;
-    a.rect(0, 0, W, H, {0, 0, 0, 255});
-    if (!a.art.bg["menu"].empty()) {
+    const float t = float(el) / kShow;
+    a.rect(-200, 0, W + 400, H, {0, 0, 0, 255});
+    const Image& sky = a.art.bg["sky"];
+    if (!sky.empty() && !a.art.logo.empty()) {
+        a.backdrop(sky);
+        if (!a.art.pegasus.empty()) {                 // behind the light: drawn before the beams
+            const Image& p = a.art.pegasus[(el / 90) % a.art.pegasus.size()];
+            const float x = -140 + t * (W + 280), y = 196 + 6 * std::sin(float(el) / 260.0f);
+            a.draw(p, std::round(x - p.ax), std::round(y - p.ay));
+            if (!a.art.rider.empty()) a.draw(a.art.rider, std::round(x - a.art.rider.ax), std::round(y - a.art.rider.ay));
+        }
+        const Image& beams = a.art.bg["beams"];
+        if (!beams.empty()) {                         // the title room's light beams, added (black = nothing)
+            SDL_Texture* bt = a.texture(beams);
+            SDL_SetTextureBlendMode(bt, SDL_BLENDMODE_ADD);
+            SDL_SetTextureAlphaMod(bt, 130);
+            a.draw(beams, 0, 0, W, H);
+            SDL_SetTextureAlphaMod(bt, 255);
+            SDL_SetTextureBlendMode(bt, SDL_BLENDMODE_BLEND);
+        }
+        const float s = 1.3f, lw = a.art.logo.w * s, lh = a.art.logo.h * s;
+        a.draw(a.art.logo, std::round((W - lw) / 2), std::round(84 - lh / 2), lw, lh);
+        a.text("RECOMP", W / 2.0f, std::round(84 + lh / 2 + 4), "yellow", "center", 1.3f);
+    } else if (!a.art.bg["menu"].empty()) {
         a.backdrop(a.art.bg["menu"]);
-        a.text("RECOMPILED", W / 2.0f, 104, "yellow", "center", 1.2f);
+        a.text("RECOMP", W / 2.0f, 104, "yellow", "center", 1.3f);
     } else {
         a.text("HERCULES", W / 2.0f, 86, "yellow", "center", 2.0f);
-        a.text("RECOMPILED", W / 2.0f, 126, "orange", "center", 1.2f);
+        a.text("RECOMP", W / 2.0f, 126, "orange", "center", 1.3f);
     }
     const float f = el < kFade ? 1.0f - float(el) / kFade
                   : el > kShow - kFade ? std::min(1.0f, float(el - (kShow - kFade)) / kFade) : 0.0f;
     SDL_SetRenderDrawBlendMode(a.ren, SDL_BLENDMODE_BLEND);
-    if (f > 0) a.rect(0, 0, W, H, {0, 0, 0, Uint8(255 * f)});
-    a.hit(0, 0, W, H, [] {}, [this, &a] { key(a, Key::Ok); });
+    if (f > 0) a.rect(-200, 0, W + 400, H, {0, 0, 0, Uint8(255 * f)});
+    a.hit(-200, 0, W + 400, H, [] {}, [this, &a] { key(a, Key::Ok); });
     if (el >= kShow) a.screen = &g_main;
 }
 void SplashScreen::key(App& a, Key) { a.screen = &g_main; }
