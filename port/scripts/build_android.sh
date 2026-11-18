@@ -40,10 +40,10 @@ rm -rf "$R" && mkdir -p "$R"
    xargs -d '\n' sha256sum < files.txt | sha256sum | cut -c1-16 > stamp.txt)
 echo "runtime files: $(wc -l < "$R/files.txt"), stamp $(cat "$R/stamp.txt")"
 
-# Gradle wrapper and placeholder icons/theme from SDL3's android-project.
+# Gradle wrapper and SDL's colors from its android-project (the app icon is
+# our own: android/app/src/main/res/mipmap-*).
 T="$SDL3_SRC/android-project"
 cp -r "$T/gradle" "$T/gradlew" android/
-for d in "$T"/app/src/main/res/mipmap-*; do cp -r "$d" android/app/src/main/res/; done
 cp "$T/app/src/main/res/values/colors.xml" android/app/src/main/res/values/
 echo "sdk.dir=$ANDROID_HOME" > android/local.properties
 (cd android && ./gradlew --no-daemon -q ${HERC_GRADLE_ARGS:-} assembleDebug $( [ -n "${HERC_KEYSTORE:-}" ] && echo assembleRelease ))

@@ -7,6 +7,5 @@
 /build/
 /app/build/
 /app/libs/
-/app/src/main/res/mipmap-*/
 /app/src/main/res/values/colors.xml
 /app/src/main/assets/runtime/

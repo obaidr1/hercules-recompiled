@@ -1206,6 +1206,15 @@ struct ConsentScreen : Screen {
 MainMenu g_main;
 UpdateScreen g_update;
 ConsentScreen g_consent;
+// Android's start picture: the disc's title backdrop (TI/TME: Disney's
+// Hercules logo) with RECOMPILED, ~2 s or until a tap; nothing of Disney in
+// the APK. Without a disc yet: the name in the font.
+struct SplashScreen : Screen {
+    uint64_t start = 0;
+    void render(App& a) override;
+    void key(App& a, Key) override;
+};
+SplashScreen g_splash;
 LevelScreen g_levels;
 OptionsScreen g_options;
 LoadScreen g_load;
@@ -1967,7 +1976,11 @@ void App::run() {
     // with a note why); "ask" (never answered, or a fresh install) means on.
     // A "no" given in 0.5.7's question stays no.
     if (ctx.store.get("share_events") == "ask") set("share_events", "yes");
-    screen = &g_main;
+#if defined(__ANDROID__)
+    screen = &g_splash;
+#else
+    screen = std::getenv("HL_SPLASH") ? static_cast<Screen*>(&g_splash) : &g_main;   // to look at it on a PC
+#endif
     events_start();
     auto script = parse_script();
     size_t next_step = 0;
@@ -2265,6 +2278,27 @@ void ConsentScreen::render(App& a) {
         a.hit(x - 65, 203, 130, 22, [this, i] { choice = i; }, [this, &a, i] { choice = i; key(a, Key::Ok); });
     }
 }
+void SplashScreen::render(App& a) {
+    constexpr uint64_t kShow = 2200, kFade = 300;
+    if (!start) start = SDL_GetTicks();
+    const uint64_t el = SDL_GetTicks() - start;
+    a.rect(0, 0, W, H, {0, 0, 0, 255});
+    if (!a.art.bg["menu"].empty()) {
+        a.backdrop(a.art.bg["menu"]);
+        a.text("RECOMPILED", W / 2.0f, 104, "yellow", "center", 1.2f);
+    } else {
+        a.text("HERCULES", W / 2.0f, 86, "yellow", "center", 2.0f);
+        a.text("RECOMPILED", W / 2.0f, 126, "orange", "center", 1.2f);
+    }
+    const float f = el < kFade ? 1.0f - float(el) / kFade
+                  : el > kShow - kFade ? std::min(1.0f, float(el - (kShow - kFade)) / kFade) : 0.0f;
+    SDL_SetRenderDrawBlendMode(a.ren, SDL_BLENDMODE_BLEND);
+    if (f > 0) a.rect(0, 0, W, H, {0, 0, 0, Uint8(255 * f)});
+    a.hit(0, 0, W, H, [] {}, [this, &a] { key(a, Key::Ok); });
+    if (el >= kShow) a.screen = &g_main;
+}
+void SplashScreen::key(App& a, Key) { a.screen = &g_main; }
+
 void ConsentScreen::key(App& a, Key k) {
     if (k == Key::Left || k == Key::Right) choice = 1 - choice;
     else if (k == Key::Ok || k == Key::Back) {
