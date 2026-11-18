@@ -1419,8 +1419,9 @@ std::vector<std::pair<std::string, std::vector<Row>>> all_pages() {
                    {"vsync", {{"on", "on"}, {"adaptive", "adaptive"}, {"vrr", "=VRR"}, {"off", "off"}}},
                    {"preset", {{"original", "p_original"}, {"hd", "p_hd"}, {"custom", "p_custom"}}}}},
         // frame_blend ("off"/"linear"/"adaptive") is hidden until CRT and overlays work with it
-        {"gfx", {{"hd_build", {}}, {"hd_mobile", kOnOff}, {"hd_sprites", kOnOff}, {"hd_levels", kOnOff}, {"hd_hud", kOnOff},
-                 {"texture_filtering", {{"nearest", "sharp"}, {"bilinear", "soft"}, {"xbr", "=XBR"}}},
+        {"hd", {{"hd_build", {}}, {"hd_mobile", kOnOff}, {"hd_sprites", kOnOff}, {"hd_levels", kOnOff},
+                {"hd_hud", kOnOff}}},
+        {"gfx", {{"texture_filtering", {{"nearest", "sharp"}, {"bilinear", "soft"}, {"xbr", "=XBR"}}},
                  {"antialiasing", kOnOff}, {"perspective_texturing", kOnOff}, {"geometry_correction", kOnOff}}},
         {"filter", {{"crt_sim", kOnOff}, {"crt_mask", pct({0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1})},
                     {"crt_bloom", pct({0, 0.1, 0.2, 0.3, 0.35, 0.4, 0.5, 0.6, 0.8, 1})}, {"scanlines", kOnOff},
