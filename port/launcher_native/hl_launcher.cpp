@@ -79,7 +79,7 @@ const Release kReleases[] = {
 #endif
 const char* const OWN_ID = HERCULES_GAME_ID;     // the release this exe was built for
 // PayPal donation page behind the main menu's donate button; empty hides it.
-const char* const kDonateUrl = "";
+const char* const kDonateUrl = "https://www.paypal.com/donate/?hosted_button_id=GSN43PWRB92P8";
 const Release& release(const std::string& id) {
     for (const auto& r : kReleases) if (id == r.id) return r;
     return kReleases[0];
