@@ -164,12 +164,19 @@ std::string toml_str(const std::string& s) {
 // ---------------------------------------------------------------- settings
 // Same keys and defaults as launcher/hercules_launcher.py DEFAULTS.
 struct Setting { const char* key; const char* kind; const char* def; };
+// Rewind keeps recording states while playing: on a phone that costs about
+// 5 % of the frame (measured in level 11 on a Pixel), so it starts off there.
+#if defined(__ANDROID__)
+constexpr const char* kRewindDefault = "false";
+#else
+constexpr const char* kRewindDefault = "true";
+#endif
 const Setting kSettings[] = {
     {"internal_resolution", "s", "1080p"}, {"window_width", "i", "0"}, {"fullscreen", "i", "0"},
     {"aspect_ratio", "s", "4:3"}, {"vsync", "s", "on"}, {"texture_filtering", "s", "nearest"},
     {"antialiasing", "b", "false"}, {"crt_filter", "s", "raw"}, {"scanlines", "b", "false"},
     {"scanline_strength", "f", "0.35"}, {"perspective_texturing", "b", "false"},
-    {"geometry_correction", "b", "false"}, {"auto_skip_fmv", "b", "false"}, {"rewind", "b", "true"},
+    {"geometry_correction", "b", "false"}, {"auto_skip_fmv", "b", "false"}, {"rewind", "b", kRewindDefault},
     {"frequency", "i", "48000"}, {"spu_hq", "b", "true"}, {"hd_sprites", "b", "true"},
     {"hd_levels", "b", "true"}, {"hd_hud", "b", "true"}, {"start_level", "s", "off"},
     {"crt_sim", "b", "false"}, {"crt_mask", "f", "0.5"}, {"crt_bloom", "f", "0.35"},
@@ -727,7 +734,15 @@ int wide_numerator(const std::string& choice) {
 void write_mod_state(const Ctx& c, const fs::path& chosen, bool new_game) {
     const std::string level = new_game ? c.store.get("start_level") : "off";
     const bool wide = c.store.get("aspect_ratio") != "4:3";
+#if defined(__ANDROID__)
+    // HD off is really off on a phone: an (empty) pack keeps the runtime's
+    // CPU mirror drawing every frame for the replacement (about 20 % of the
+    // frame in level 11 on a Pixel). Switching HD on in the game then takes
+    // effect as textures load anew (a level start).
+    const fs::path pack = chosen;
+#else
     const fs::path pack = !chosen.empty() ? chosen : hd_pack_ready(c) ? pack_none(c) : fs::path{};
+#endif
     std::string t = "format_version = 2\n";
     for (const char* p : {"hercules.hd-sprites", "psx.enhancement.hd-textures", "hercules.level-select",
                           "hercules.widescreen", "hercules.skip-intro", "psx.enhancement.cd-speed",
