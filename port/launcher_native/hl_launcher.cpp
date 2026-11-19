@@ -2492,6 +2492,14 @@ void SplashScreen::render(App& a) {
         a.draw(sh, lx + (2 - 4) * s, ly + (3 - 4) * s, sh.w * s, sh.h * s);
         a.draw(a.art.logo, lx, ly, lw, lh);
         a.text("RECOMP", W / 2.0f, std::round(84 + lh / 2 + 4), "yellow", "center", 1.3f);
+        // When Pegasus reaches the middle (half way), the author's name flies
+        // in after him from the left and settles under RECOMP.
+        constexpr uint64_t kCredit = kShow / 2, kFly = 800;
+        if (el >= kCredit) {
+            const float u = std::min(1.0f, float(el - kCredit) / kFly), e = 1 - (1 - u) * (1 - u) * (1 - u);
+            const float from = -a.ox - 120, x = from + (W / 2.0f - from) * e;
+            a.full_stage([&] { a.text("MADE BY OBAIDR1", a.ox + x, std::round(84 + lh / 2 + 31), "orange", "center", 0.8f); });
+        }
     } else if (!a.art.bg["menu"].empty()) {
         a.backdrop(a.art.bg["menu"]);
         a.text("RECOMP", W / 2.0f, 104, "yellow", "center", 1.3f);
