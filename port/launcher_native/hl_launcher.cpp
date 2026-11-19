@@ -1298,7 +1298,7 @@ struct App {
 
     // ---------------------------------------------------------- HD build
 #if defined(__ANDROID__)
-    // a 1.6 GB download: only when the player asked for it in the options
+    // a 1.1 GB download (the phone pack): only when the player asked for it in the options
     bool hd_wanted() const { return ctx.store.get("hd_auto") == "true"; }
 #else
     bool hd_wanted() const { return ctx.store.get("hd_auto") != "false"; }
@@ -1972,7 +1972,9 @@ void App::hd_start() {
     if (hd_busy()) return;
     if (ctx.exe.empty()) { hd_gave_up = true; return; }   // a release this APK does not hold
     android_hd_allow_mobile(ctx.store.b("hd_mobile"));
-    if (!android_hd_start(kHdApi, ctx.id, pack_base(ctx).u8string(), hd_data(ctx).u8string())) { hd_gave_up = true; return; }
+    // HL_HD_API (tests only, files/android_env.txt): another release list, e.g. a copy served over adb reverse
+    const char* api = std::getenv("HL_HD_API");
+    if (!android_hd_start(api && *api ? api : kHdApi, ctx.id, pack_base(ctx).u8string(), hd_data(ctx).u8string())) { hd_gave_up = true; return; }
     hd_polled = 0;
 }
 
@@ -2108,7 +2110,10 @@ void App::hd_line(float y) {
     } else {
         msg = T("hd_setup", {{"p", std::to_string(p)}});
     }
-    text(msg, W / 2.0f, y, "yellow", "center");
+    // no wider than the bar's surroundings: on a wide stage the muses and the
+    // donate button sit right beside it (long "... WIRD HERUNTERGELADEN" ran under both)
+    const float fs = std::min(1.0f, 210.0f / std::max(1.0f, float(text_width(msg))));
+    text(msg, W / 2.0f, y + (1 - fs) * 8, "yellow", "center", fs);
     const float bw = 200, bx = (W - bw) / 2, by = y + 24;
     rect(bx - 1, by - 1, bw + 2, 6, {107, 58, 26, 255});
     rect(bx, by, bw, 4, {20, 8, 4, 220});

@@ -28,8 +28,11 @@ import org.tukaani.xz.XZInputStream;
  * downloads (GitHub release "hd-packs", hercules/tools/hd_pack_release.py),
  * without Python. Called from the launcher (hl_launcher.cpp, JNI):
  *
- *   start(api, serial, pack, data)   downloads hd-<serial>-core.tar.xz and
- *                                    hd-<serial>-levels.tar to data/downloads,
+ *   start(api, serial, pack, data)   downloads hd-<serial>-mobile-core.tar.xz
+ *                                    and hd-<serial>-mobile-levels.tar (the
+ *                                    half-size pack for phones, ~1.1 GB) when
+ *                                    the release has them, else the full
+ *                                    hd-<serial>-core/-levels, to data/downloads,
  *                                    checks each against SHA256SUMS.txt,
  *                                    unpacks them to <pack>.installing and
  *                                    swaps that in as <pack>
@@ -155,9 +158,16 @@ public final class HdDownload {
     private static void install(String api, String serial, File pack, File data) throws Failed {
         waitForNetwork();
         Map<String, String[]> assets = releaseAssets(api);   // name -> {url, sha256, size}
-        String core = "hd-" + serial + "-core.tar.xz", levels = "hd-" + serial + "-levels.tar";
+        String variant = "mobile";
+        String core = "hd-" + serial + "-mobile-core.tar.xz", levels = "hd-" + serial + "-mobile-levels.tar";
+        if (!assets.containsKey(core) || !assets.containsKey(levels)) {   // a release without the phone pack
+            variant = "full";
+            core = "hd-" + serial + "-core.tar.xz";
+            levels = "hd-" + serial + "-levels.tar";
+        }
         if (!assets.containsKey(core) || !assets.containsKey(levels))
             throw new Failed("download", "no ready pack for " + serial);
+        log(data, "pack variant " + variant);
         String[] names = {core, levels};
         long total = 0;
         for (String n : names) total += Long.parseLong(assets.get(n)[2]);
@@ -186,7 +196,8 @@ public final class HdDownload {
         progress("install", 0.5, "running", null, true);
         if (!new File(tmp, "replacements").isDirectory() || !new File(tmp, "config.yaml").exists())
             throw new Failed("download", "archives without config.yaml / replacements/");
-        writeText(new File(tmp, MARKER), "{\"serial\": \"" + serial + "\", \"core\": \"" + assets.get(core)[1]
+        writeText(new File(tmp, MARKER), "{\"serial\": \"" + serial + "\", \"variant\": \"" + variant
+                  + "\", \"core\": \"" + assets.get(core)[1]
                   + "\", \"levels\": \"" + assets.get(levels)[1] + "\"}");
         pack.getParentFile().mkdirs();
         File old = new File(pack.getPath() + ".replaced");
