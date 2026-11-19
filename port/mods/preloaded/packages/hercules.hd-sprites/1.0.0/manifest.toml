@@ -53,6 +53,14 @@ description = "Collect original texture usage while playing; per-block sprite up
 type = "boolean"
 default = "false"
 
+[[option]]
+feature = "hd-sprites"
+id = "effects"
+label = "HD for effects"
+description = "Also give semi-transparent objects (ghosts, flames, sparks, shadows) their HD blocks; off keeps them as on the disc."
+type = "boolean"
+default = "true"
+
 [[plugin]]
 feature = "hd-sprites"
 id = "hercules.hd-sprites"

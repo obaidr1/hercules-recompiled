@@ -85,6 +85,11 @@ static int seen_opaque(uint32_t obj) {
     return 0;
 }
 
+/* Option "effects": semi-transparent objects get HD blocks too (level 11's
+ * souls, flames and swirls are such objects); on by default, the mod itself
+ * runs only with HD on. Off: they keep the disc's pixels. */
+static int s_effects_hd;
+
 static Block s_blocks[MAX_BLOCKS];
 static uint8_t s_pixels[MAX_BLOCKS][32 * 32];
 static uint32_t s_count;
@@ -126,9 +131,11 @@ static void on_decode(struct CPUState* cpu, uint32_t address) {
                 s_opaque[s_opaque_next] = obj;
                 s_opaque_next = (s_opaque_next + 1) % OPAQUE_SEEN;
             }
-        } else if (!seen_opaque(obj)) {
+        } else if (!seen_opaque(obj) && !s_effects_hd) {
             psx_mod_counter_add("hercules.hd-sprites.effect_native", 1);
             return;
+        } else if (!seen_opaque(obj)) {
+            psx_mod_counter_add("hercules.hd-sprites.effect_hd", 1);
         } else {
             psx_mod_counter_add("hercules.hd-sprites.flash_hd", 1);
         }
@@ -203,6 +210,7 @@ static void on_activate(void) {
     s_count = 0;
     s_owner = NULL;
     s_in_flush = 0;
+    s_effects_hd = option_true("effects", 1);
     (void)psx_mod_set_hd_texture_pack("pack", option_true("replacements", 1),
                                       option_true("dump", 0));
 }
