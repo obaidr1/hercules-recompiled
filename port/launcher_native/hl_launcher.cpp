@@ -2897,7 +2897,8 @@ struct Canvas {
             for (int xx = x0; xx < x1; ++xx) px[size_t(yy) * w + xx] = blend(px[size_t(yy) * w + xx], c.r, c.g, c.b, c.a);
     }
     // src rect of an RGBA image to stage (dx, dy) at f stage px per source px
-    void blit(const Image& im, int sx, int sy, int sw_, int sh, float dx, float dy, float f = 1, uint8_t alpha = 255) {
+    void blit(const Image& im, int sx, int sy, int sw_, int sh, float dx, float dy, float f = 1, uint8_t alpha = 255,
+              bool flip = false) {
         const int x0 = ox + int(std::floor(dx * k)), y0 = oy + int(std::floor(dy * k));
         const int ow = int(sw_ * f * k + 0.5f), oh = int(sh * f * k + 0.5f);
         for (int yy = 0; yy < oh; ++yy) {
@@ -2907,7 +2908,8 @@ struct Canvas {
             for (int xx = 0; xx < ow; ++xx) {
                 const int tx = x0 + xx;
                 if (tx < 0 || tx >= w) continue;
-                const uint8_t* s = im.at(sx + std::min(sw_ - 1, int(xx / (f * k))), syy);
+                const int col = std::min(sw_ - 1, int(xx / (f * k)));
+                const uint8_t* s = im.at(sx + (flip ? sw_ - 1 - col : col), syy);
                 const uint8_t a = uint8_t(s[3] * alpha / 255);
                 if (a) px[size_t(ty) * w + tx] = blend(px[size_t(ty) * w + tx], s[0], s[1], s[2], a);
             }
@@ -2924,6 +2926,7 @@ struct Menu {
     Image plaster;
     Canvas cv;
     int page = 0, row = 1;
+    bool options = false;                         // the option pages (from PAUSE's OPTIONS), else PAUSE
     int press_row = -1, press_d = 0;              // touch: the row under a finger (-1 none)
     int flash_row = -1;                           // a value just changed: it flashes until flash_until
     uint64_t flash_until = 0;
@@ -2931,6 +2934,7 @@ struct Menu {
     uint64_t pad_repeat_at = 0;
 };
 Menu m;
+constexpr int kBackRow = 1000;                    // touch: the BACK button of the option pages
 
 // the launcher's language: the chosen one, else the system's
 std::string menu_lang() {
@@ -3008,7 +3012,11 @@ std::vector<MPage> menu_pages() {
         return MRow{key, kOnOff};
     };
     std::vector<MPage> out;
-    out.push_back({"pause", {{"act.resume", {}}, {"act.save", {}}, {"act.load", {}}, {"act.quit", {}}}});
+    if (!m.options) {                            // PAUSE is a page of its own; OPTIONS opens the others
+        out.push_back({"pause", {{"act.resume", {}}, {"act.save", {}}, {"act.load", {}}, {"act.options", {}},
+                                 {"act.quit", {}}}});
+        return out;
+    }
     MPage gfx{"gfx", {}};
     if (hd_pack_ready(m.ctx))
         for (const char* k : {"hd_sprites", "hd_levels", "hd_hud"}) gfx.rows.push_back(from_launcher(k));
@@ -3106,10 +3114,21 @@ void render() {
     m.cv.resize(ww, wh);
     const float left = -float(m.cv.ox) / m.cv.k;
     m.cv.fill(left, -float(m.cv.oy) / m.cv.k, m.cv.sw, float(m.cv.h) / m.cv.k, {8, 3, 2, 170});   // dim the game
-    if (!m.plaster.empty()) m.cv.blit(m.plaster, 0, 0, m.plaster.w, std::min(m.plaster.h, 240), 0, 0, 1, 238);
+    if (!m.plaster.empty()) {
+        const int ph = std::min(m.plaster.h, 240), strip = std::min(48, m.plaster.w);
+        m.cv.blit(m.plaster, 0, 0, m.plaster.w, ph, 0, 0, 1, 238);
+        // a wide screen: the picture's edge strips continue it, mirrored in turn (as the launcher's backdrop)
+        bool flip = true;
+        for (float x = -strip; x > left - strip; x -= strip, flip = !flip)
+            m.cv.blit(m.plaster, 0, 0, strip, ph, x, 0, 1, 238, flip);
+        flip = true;
+        for (float x = float(m.plaster.w); x < left + m.cv.sw; x += strip, flip = !flip)
+            m.cv.blit(m.plaster, m.plaster.w - strip, 0, strip, ph, x, 0, 1, 238, flip);
+    }
     const auto ps = menu_pages();
     const MPage& pg = ps[size_t(m.page) % ps.size()];
-    text("< " + T("pages." + pg.title) + " >", W / 2.0f, 6, m.row == 0 ? "blue" : "yellow", "center");
+    if (m.options) text("< " + T("pages." + pg.title) + " >", W / 2.0f, 6, m.row == 0 ? "blue" : "yellow", "center");
+    else text(T("pages.pause"), W / 2.0f, 6, "yellow", "center");
     if (pg.title == "keys") {
         for (size_t i = 0; i < pg.rows.size(); ++i) {
             const MRow& r = pg.rows[i];
@@ -3163,9 +3182,12 @@ void render() {
             }
         }
 #if defined(__ANDROID__)
-        if (pg.title == "pause") text(T("touch.pause_hint"), W / 2.0f, 150, "orange", "center", 0.6f);
+        if (pg.title == "pause") {               // shrunk to fit when a language's line is long
+            const std::string hint = T("touch.pause_hint");
+            text(hint, W / 2.0f, 192, "orange", "center", std::min(0.6f, 296.0f / std::max(1.0f, text_width(hint, 1.0f))));
+        }
 #else
-        if (pg.title == "pause") text(T("ingame.hint"), W / 2.0f, 150, "orange", "center", 0.6f);
+        if (pg.title == "pause") text(T("ingame.hint"), W / 2.0f, 192, "orange", "center", 0.6f);
 #endif
         // level textures are matched when a level uploads them, so switching
         // HD scenery back on shows from the next level (BUG-20261014-004)
@@ -3173,7 +3195,12 @@ void render() {
             text(T("ingame.hd_levels_next"), W / 2.0f, 203, "orange", "center", 0.6f);
     }
 #if defined(__ANDROID__)
-    text(T("touch.help_menu"), W / 2.0f, 218, "yellow", "center", 0.7f);
+    if (m.options) {                             // no keys on a phone: a button back to PAUSE
+        if (m.press_row == kBackRow) m.cv.fill(110, 214, 100, 20, {255, 230, 140, 70});
+        text(T("ingame.back"), W / 2.0f, 216, "yellow", "center", 0.8f);
+    } else {
+        text(T("touch.help_menu"), W / 2.0f, 218, "yellow", "center", 0.7f);
+    }
 #else
     text(T("help_back"), W / 2.0f, 218, "yellow", "center", 0.7f);
 #endif
@@ -3181,7 +3208,11 @@ void render() {
 }
 
 // ---------------------------------------------------------------- input
-void close_menu() { m.open = false; m.quit_armed = false; m.levels_note = false; m.capture = -1; }
+void close_menu() { m.open = false; m.options = false; m.quit_armed = false; m.levels_note = false; m.capture = -1; }
+
+// OPTIONS <-> PAUSE
+void open_options() { m.options = true; m.page = 0; m.row = 1; m.quit_armed = false; m.dirty = true; }
+void back_to_pause() { m.options = false; m.page = 0; m.row = 4; m.levels_note = false; m.capture = -1; m.dirty = true; }
 
 // Leave the game for the launcher: the menu's "quit", and after a game over
 // (hercules.skip-intro launcher-return).
@@ -3203,6 +3234,7 @@ void step(int d) {
     if (r.choices.empty()) {                     // actions: on OK only
         if (d != 0) return;
         if (r.key == "act.resume") close_menu();
+        else if (r.key == "act.options") open_options();
         else if (r.key == "act.save" || r.key == "act.load") {
             // No F-keys on a phone: save into the first free slot (else the
             // oldest), load the newest; the launcher's LOAD GAME lists them all.
@@ -3243,14 +3275,15 @@ void nav(Key k) {
     const auto ps = menu_pages();
     const MPage& pg = ps[size_t(m.page) % ps.size()];
     const int n = int(pg.rows.size()) + 1;
+    const int first = m.options ? 0 : 1;         // PAUSE's title is not a row
     if (k != Key::Ok) m.quit_armed = false;
     switch (k) {
-    case Key::Up: m.row = (m.row + n - 1) % n; break;
-    case Key::Down: m.row = (m.row + 1) % n; break;
-    case Key::Left: step(-1); break;
-    case Key::Right: step(1); break;
+    case Key::Up: m.row = m.row <= first ? n - 1 : m.row - 1; break;
+    case Key::Down: m.row = m.row + 1 >= n ? first : m.row + 1; break;
+    case Key::Left: if (m.row > 0 || m.options) step(-1); break;
+    case Key::Right: if (m.row > 0 || m.options) step(1); break;
     case Key::Ok: if (m.row == 0) step(1); else step(0); break;
-    case Key::Back: close_menu(); break;
+    case Key::Back: if (m.options) back_to_pause(); else close_menu(); break;
     default: return;
     }
     m.dirty = true;
@@ -3294,6 +3327,7 @@ void hook_open() {
     if (!load()) { psx_host_osd("Menu unavailable: disc art not found", 2500); return; }
     m.ctx.store.load();
     m.open = true;
+    m.options = false;
     m.page = 0;
     m.row = 1;
     m.quit_armed = false;
@@ -3366,7 +3400,12 @@ int hook_image(const uint32_t** px, int* w, int* h) {
 int touch_target(float sx, float sy, int* d) {
     const auto ps = menu_pages();
     const MPage& pg = ps[size_t(m.page) % ps.size()];
-    if (sy >= 0 && sy < 26) { *d = sx < W / 2.0f ? -1 : 1; return 0; }
+    if (m.options && sy >= 210 && sy < 236 && sx >= 100 && sx < 220) { *d = 0; return kBackRow; }
+    if (sy >= 0 && sy < 26) {
+        if (!m.options) return -1;
+        *d = sx < W / 2.0f ? -1 : 1;
+        return 0;
+    }
     for (size_t i = 0; i < pg.rows.size(); ++i) {
         const MRow& r = pg.rows[i];
         if (r.choices.empty()) {
@@ -3393,12 +3432,13 @@ void hook_touch(float x, float y, int phase) {
     if (phase == 0) {
         m.press_row = row;
         m.press_d = d;
-        if (row >= 0) { m.row = row; psx_android_haptic(PSX_HAPTIC_PRESS); }
+        if (row >= 0) { if (row != kBackRow) m.row = row; psx_android_haptic(PSX_HAPTIC_PRESS); }
     } else if (phase == 1) {
         if (m.press_row >= 0 && (row != m.press_row || d != m.press_d)) m.press_row = -1;
     } else {
         if (m.press_row >= 0 && row == m.press_row && d == m.press_d) {
             psx_android_haptic(PSX_HAPTIC_CONFIRM);
+            if (row == kBackRow) { back_to_pause(); m.press_row = -1; return; }
             m.row = row;
             if (row == 0 || d != 0) step(d); else step(0);
         }
