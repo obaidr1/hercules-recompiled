@@ -837,6 +837,7 @@ struct Art {
     // the start splash (Android): the logo cut out of the menu picture, and
     // Hercules on Pegasus from the flying level's sprites (SD1/S1.48)
     Image logo, logo_shadow;
+    int logo_x = 0, logo_y = 0;                       // where the logo sits in TI/TME
     std::vector<Image> pegasus, rider;
 };
 
@@ -844,7 +845,7 @@ struct Art {
 // wall): its saturated, bright pixels, small specks (the wall's own coloured
 // spots) dropped. No outline (the wall around the letters made a dark frame);
 // logo_shadow() gives it a soft shadow instead.
-Image cut_logo(const Image& menu) {
+Image cut_logo(const Image& menu, int* at_x = nullptr, int* at_y = nullptr) {
     if (menu.w < 270 || menu.h < 94) return {};
     const int X0 = 50, Y0 = 2, w = 220, h = 92;
     Image out = menu.crop(X0, Y0, X0 + w, Y0 + h);
@@ -877,8 +878,14 @@ Image cut_logo(const Image& menu) {
         }
         if (part.size() < 40 || (maxx < 45 && maxy < 30)) for (int c : part) m[c] = 0;
     }
+    int bx = w, by = h;
     for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) out.at(x, y)[3] = m[size_t(y) * w + x] ? 255 : 0;
+        for (int x = 0; x < w; ++x) {
+            out.at(x, y)[3] = m[size_t(y) * w + x] ? 255 : 0;
+            if (m[size_t(y) * w + x]) { bx = std::min(bx, x); by = std::min(by, y); }
+        }
+    if (at_x) *at_x = X0 + bx;
+    if (at_y) *at_y = Y0 + by;
     return out.crop_alpha();
 }
 
@@ -955,7 +962,7 @@ bool load_art(const Disc& d, const std::string& release, Art& a, std::string* er
                                                  {"7", 21}, {"8", 22}, {"9", 23}, {"10", 24}, {"11", 25}};
     for (auto [k, n] : names) if (s16.frames.count(n)) a.level_name[k] = s16.frames[n].crop_alpha();
     pic("TI/LSG.0", 0, a.bg["sky"]);                       // Olympus in the clouds (splash)
-    a.logo = cut_logo(a.bg["menu"]);
+    a.logo = cut_logo(a.bg["menu"], &a.logo_x, &a.logo_y);
     a.logo_shadow = logo_shadow(a.logo);
     {
         SpriteFrames peg;
@@ -1059,9 +1066,53 @@ struct App {
     // stage the sides get the same picture scaled to the stage width,
     // cropped at the top and bottom and darkened, as a frame. On the PC the
     // stage is W wide: just the full-stage draw.
+    // Draw across the whole stage (the sides included): stage x = central x + ox.
+    template <class F> void full_stage(F&& f) {
+        SDL_Rect vp;
+        SDL_GetRenderViewport(ren, &vp);
+        SDL_SetRenderViewport(ren, nullptr);
+        f();
+        SDL_SetRenderViewport(ren, &vp);
+    }
+    // A picture filling the whole stage: scaled to cover it, cut at the top
+    // and bottom (anchor 0 keeps the top, 0.5 the middle).
+    void cover(const Image& img, float anchor = 0.5f) {
+        if (img.empty()) return;
+        full_stage([&] {
+            const float k = std::max(sw / img.w, float(H) / img.h), dw = img.w * k, dh = img.h * k;
+            draw(img, (sw - dw) / 2, (H - dh) * anchor, dw, dh);
+        });
+    }
+    // The 4:3 picture in the middle, the sides continued with its outer
+    // strips, mirrored back and forth (a wall goes on; titles in the middle
+    // are not repeated).
+    std::map<const Image*, std::pair<Image, Image>> strips;
+    void extend(const Image& img, int strip = 48) {
+        if (img.empty()) return;
+        auto& st = strips[&img];
+        if (st.first.empty()) st = {img.crop(0, 0, strip, img.h), img.crop(img.w - strip, 0, img.w, img.h)};
+        SDL_Texture* main_t = texture(img);
+        SDL_BlendMode bm;
+        Uint8 cr, cg, cb;
+        SDL_GetTextureBlendMode(main_t, &bm);
+        SDL_GetTextureColorMod(main_t, &cr, &cg, &cb);
+        for (const Image* side : {&st.first, &st.second}) {   // the strips draw like the picture (beams: screen blend)
+            SDL_Texture* t = texture(*side);
+            SDL_SetTextureBlendMode(t, bm);
+            SDL_SetTextureColorMod(t, cr, cg, cb);
+        }
+        full_stage([&] {
+            draw(img, ox, 0, W, H);
+            bool flip = true;
+            for (float x = ox - strip; x > -strip; x -= strip, flip = !flip) draw(st.first, x, 0, strip, H, flip);
+            flip = true;
+            for (float x = ox + W; x < sw; x += strip, flip = !flip) draw(st.second, x, 0, strip, H, flip);
+        });
+    }
     void backdrop(const Image& img) {
         if (img.empty()) return;
-        if (sw > W) {
+        if (sw > W) { extend(img); return; }   // wide stage: the picture's sides continue it
+        if (false) {
             const float h = H * sw / W;
             SDL_Rect vp;
             SDL_GetRenderViewport(ren, &vp);
@@ -1314,10 +1365,15 @@ LoadScreen g_load;
 constexpr int kMenuAnchorX = 162, kMenuAnchorY = 118;
 
 void MainMenu::render(App& a) {
+    // Wide stage: the menu picture's wall continues at the sides (backdrop),
+    // the muses move out towards the screen edges.
     a.backdrop(a.art.bg["menu"]);
+    const float spread = a.ox * 0.55f;            // how far the muses move out (wide stage)
     auto muse = [&](std::vector<Image>& f, float x, float y, float fps, bool flip = false, int offset = 0) {
         if (f.empty()) return;
-        a.draw(f[(a.anim(f.size(), fps) + offset) % f.size()], x, y, -1, -1, flip);
+        const Image& im = f[(a.anim(f.size(), fps) + offset) % f.size()];
+        if (spread <= 0) { a.draw(im, x, y, -1, -1, flip); return; }
+        a.full_stage([&] { a.draw(im, a.ox + x + (x < W / 2 ? -spread : spread), y, -1, -1, flip); });
     };
     muse(a.art.muse_a, 6, 100, 7); muse(a.art.muse_b, 40, 104, 6);
     muse(a.art.muse_c, 258, 100, 7); muse(a.art.muse_a, 224, 104, 5, true, 3);
@@ -1393,9 +1449,12 @@ void MainMenu::render(App& a) {
         constexpr float f = 0.5f;
         const std::string label = a.T("donate");
         const float tw = float(a.text_width(label, f)), th = float(a.art.font.height) * a.art.font.scale * f;
-        const float bw = tw + 8, bh = th + 4, bx = W - bw - 4, by = H - bh - 4;
-        a.frame(bx, by, bw, bh, sel == 4 ? SDL_Color{90, 140, 255, 255} : SDL_Color{107, 58, 26, 255});
-        a.text(label, bx + 4, by + 2, sel == 4 ? "blue" : "yellow", "left", f);
+        // in the screen's corner: on a wide stage that is past the 4:3 middle
+        const float bw = tw + 8, bh = th + 4, bx = (a.sw - a.ox) - bw - 4, by = H - bh - 4;
+        a.full_stage([&] {
+            a.frame(a.ox + bx, by, bw, bh, sel == 4 ? SDL_Color{90, 140, 255, 255} : SDL_Color{107, 58, 26, 255});
+            a.text(label, a.ox + bx + 4, by + 2, sel == 4 ? "blue" : "yellow", "left", f);
+        });
         a.hit(bx, by, bw, bh, [this] { sel = 4; }, [this, &a] { sel = 4; activate(a); });
     }
     const std::string lv = a.ctx.store.get("start_level");
@@ -2095,9 +2154,13 @@ void App::run() {
             const float vw = std::min(float(ww), wh * 4.0f / 3.0f), vh = vw * 3.0f / 4.0f;
             view = {(ww - vw) / 2, (wh - vh) / 2, vw, vh};
 #if defined(__ANDROID__)
+            constexpr bool wide_stage = true;
+#else
+            static const bool wide_stage = std::getenv("HL_WIDE") != nullptr;   // the phone's stage on a PC (drafts)
+#endif
             // Fill the screen: the stage grows sideways to the window's shape
             // (same unit size as the 4:3 view), the screens stay centred.
-            if (ww > 0 && wh > 0) {
+            if (wide_stage && ww > 0 && wh > 0) {
                 const float want = std::max(float(W), std::round(240.0f * ww / wh));
                 if (want != sw || !stage) {
                     if (stage) SDL_DestroyTexture(stage);
@@ -2109,7 +2172,6 @@ void App::run() {
                 }
                 view = {0, 0, float(ww), float(wh)};
             }
-#endif
         }
         auto to_stage = [&](float x, float y, float& sx, float& sy) {
             float px = x, py = y;
@@ -2380,23 +2442,23 @@ void SplashScreen::render(App& a) {
     a.rect(-200, 0, W + 400, H, {0, 0, 0, 255});
     const Image& sky = a.art.bg["sky"];
     if (!sky.empty() && !a.art.logo.empty()) {
-        a.backdrop(sky);
-        if (!a.art.pegasus.empty()) {                 // behind the light: drawn before the beams
+        a.cover(sky, 0.55f);
+        if (!a.art.pegasus.empty()) a.full_stage([&] {   // behind the light: drawn before the beams
             constexpr float k = 1.5f;                 // a bit larger than in the game
             const size_t f = (el / 90) % a.art.pegasus.size();
-            const float x = -180 + t * (W + 360), y = 200 + 6 * std::sin(float(el) / 260.0f);
+            const float x = -180 + t * (a.sw + 360), y = 200 + 6 * std::sin(float(el) / 260.0f);
             auto put = [&](const Image& im) {
                 a.draw(im, std::round(x - im.ax * k), std::round(y - im.ay * k), im.w * k, im.h * k);
             };
             put(a.art.pegasus[f]);
             if (!a.art.rider.empty()) put(a.art.rider[f % a.art.rider.size()]);
-        }
+        });
         const Image& beams = a.art.bg["beams"];
         if (!beams.empty()) {                         // the title room's light beams, added (black = nothing)
             SDL_Texture* bt = a.texture(beams);
             SDL_SetTextureBlendMode(bt, SDL_BLENDMODE_ADD);
             SDL_SetTextureAlphaMod(bt, 130);
-            a.draw(beams, 0, 0, W, H);
+            a.cover(beams, 0.5f);
             SDL_SetTextureAlphaMod(bt, 255);
             SDL_SetTextureBlendMode(bt, SDL_BLENDMODE_BLEND);
         }
@@ -2690,7 +2752,9 @@ int launcher_main(int argc, char** argv) {
 #if defined(__ANDROID__)
     app.win = SDL_CreateWindow("Hercules Recompiled", 0, 0, SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
 #else
-    app.win = SDL_CreateWindow("Hercules Recompiled", 1024, 768, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    int win_w = 1024, win_h = 768;
+    if (const char* e = std::getenv("HL_WINDOW")) std::sscanf(e, "%dx%d", &win_w, &win_h);   // drafts: e.g. 2856x1280
+    app.win = SDL_CreateWindow("Hercules Recompiled", win_w, win_h, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
 #endif
     app.ren = app.win ? SDL_CreateRenderer(app.win, nullptr) : nullptr;
     if (!app.ren) {
