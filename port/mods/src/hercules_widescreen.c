@@ -145,8 +145,12 @@ static void on_backdrop(struct CPUState* cpu, uint32_t address) {
  * drawn as three SPRTs per layer by builder(x, y, w, h, [sp+0x10] u, [sp+0x14]
  * v, [sp+0x18] depth) -- the partial left piece, one full 256-px repeat and
  * the partial right piece. While the margin is open, every full repeat also
- * gets the neighbouring repeats at x-256 and x+256 (same stack arguments), so
- * the sky continues into the margins. Each call just adds one SPRT to the OT. */
+ * gets the neighbouring repeats at x-256 and x+256, so the sky continues into
+ * the margins. Each call just adds one SPRT to the OT. Some skies loop over
+ * 512 px from two halves (level 9: other texture page or v for the partial
+ * pieces than for the full repeat): the neighbours then take the half of the
+ * partial piece drawn just before (its v and page, u 0), not the full
+ * repeat's -- otherwise the margins showed the wrong half. */
 #define JAL_SETSPRT 0x0C00600Eu
 #define ORI_V0_64   0x34020064u
 typedef struct { uint32_t func, jal_addr, ori_addr; } Panorama;
@@ -157,6 +161,7 @@ static const Panorama k_panoramas[] = {
 };
 #define PANORAMA_COUNT (sizeof(k_panoramas) / sizeof(k_panoramas[0]))
 static int s_in_panorama;
+static uint32_t s_side_v, s_side_page, s_side_func;   /* last partial piece's half */
 
 static void on_panorama(struct CPUState* cpu, uint32_t address) {
     if (s_in_panorama || psx_mod_widescreen_view_x_margin() <= 0) return;
@@ -166,13 +171,41 @@ static void on_panorama(struct CPUState* cpu, uint32_t address) {
             psx_mod_read_word(k_panoramas[i].jal_addr) == JAL_SETSPRT &&
             psx_mod_read_word(k_panoramas[i].ori_addr) == ORI_V0_64)
             pn = &k_panoramas[i];
-    if (!pn || cpu->gpr[6] != 0x100u) return;     /* only the full repeat */
+    if (!pn) return;
+    const uint32_t sp = cpu->gpr[29];
+    if (cpu->gpr[6] != 0x100u) {                  /* a partial piece: remember its half */
+        s_side_v = psx_mod_read_word(sp + 0x14u);
+        s_side_page = psx_mod_read_word(sp + 0x18u);
+        s_side_func = pn->func;
+        return;
+    }
     const uint32_t ra = cpu->gpr[REG_RA];
     const uint32_t x = cpu->gpr[4], y = cpu->gpr[5], w = cpu->gpr[6], h = cpu->gpr[7];
+    const uint32_t u0 = psx_mod_read_word(sp + 0x10u), v0 = psx_mod_read_word(sp + 0x14u),
+                   page0 = psx_mod_read_word(sp + 0x18u);
+    const int other_half = s_side_func == pn->func && (s_side_v != v0 || s_side_page != page0);
+    if (other_half) {
+        psx_mod_write_word(sp + 0x10u, 0);
+        psx_mod_write_word(sp + 0x14u, s_side_v);
+        psx_mod_write_word(sp + 0x18u, s_side_page);
+        psx_mod_counter_add("hercules.widescreen.panorama_512", 1);
+    }
     s_in_panorama = 1;
     (void)psx_mod_call_guest(cpu, pn->func, ra, x - 0x100u, y, w, h);
     (void)psx_mod_call_guest(cpu, pn->func, ra, x + 0x100u, y, w, h);
     s_in_panorama = 0;
+    s_side_func = 0;
+    if (other_half) {
+        psx_mod_write_word(sp + 0x10u, u0);
+        psx_mod_write_word(sp + 0x14u, v0);
+        psx_mod_write_word(sp + 0x18u, page0);
+        /* a 512-px loop: half A only reaches back to its own start, before it
+         * comes the full repeat's half again */
+        s_in_panorama = 1;
+        (void)psx_mod_call_guest(cpu, pn->func, ra, x - 0x200u, y, w, h);
+        (void)psx_mod_call_guest(cpu, pn->func, ra, x + 0x200u, y, w, h);
+        s_in_panorama = 0;
+    }
     /* restore the original arguments; the original body then draws its own repeat */
     cpu->gpr[4] = x; cpu->gpr[5] = y; cpu->gpr[6] = w; cpu->gpr[7] = h;
     psx_mod_counter_add("hercules.widescreen.panorama", 1);
