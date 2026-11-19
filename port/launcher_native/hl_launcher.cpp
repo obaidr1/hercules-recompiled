@@ -1364,6 +1364,24 @@ LoadScreen g_load;
 // image, anchor 110,20, sat at 52,98).
 constexpr int kMenuAnchorX = 162, kMenuAnchorY = 118;
 
+// PayPal's double-P mark as a small pixel icon (dark blue P behind, light
+// blue P in front), for the donate button.
+const Image& paypal_icon() {
+    static Image img;
+    if (!img.empty()) return img;
+    static const char* const P[] = {"######..", "#######.", "##...##.", "##...##.", "##...##.", "#######.",
+                                    "######..", "##......", "##......", "##......", "##......", "##......"};
+    img = Image::make(11, 15);
+    auto put = [&](int ox, int oy, uint8_t r, uint8_t g, uint8_t b) {
+        for (int y = 0; y < 12; ++y)
+            for (int x = 0; x < 8; ++x)
+                if (P[y][x] == '#') { uint8_t* q = img.at(ox + x, oy + y); q[0] = r; q[1] = g; q[2] = b; q[3] = 255; }
+    };
+    put(3, 0, 0x00, 0x30, 0x87);                  // #003087
+    put(0, 3, 0x00, 0x9C, 0xDE);                  // #009CDE
+    return img;
+}
+
 void MainMenu::render(App& a) {
     // Wide stage: the menu picture's wall continues at the sides (backdrop),
     // the muses move out towards the screen edges.
@@ -1446,14 +1464,20 @@ void MainMenu::render(App& a) {
     // Donate: a small framed button in the bottom right corner (right of the
     // HD progress bar), the fifth entry for keys and gamepads.
     if (*kDonateUrl) {
-        constexpr float f = 0.5f;
+        constexpr float f = 0.6f;
         const std::string label = a.T("donate");
         const float tw = float(a.text_width(label, f)), th = float(a.art.font.height) * a.art.font.scale * f;
-        // in the screen's corner: on a wide stage that is past the 4:3 middle
-        const float bw = tw + 8, bh = th + 4, bx = (a.sw - a.ox) - bw - 4, by = H - bh - 4;
+        // bottom right; on a wide stage past the 4:3 middle, but clear of the
+        // screen's rounded corner. PayPal's mark first, so it is seen at once.
+        const Image& icon = paypal_icon();
+        const float ih = std::round(th + 2), iw = icon.w * ih / icon.h;   // on a white tile, PayPal's own look
+        const float bw = iw + tw + 15, bh = ih + 6;
+        const float bx = a.ox > 0 ? (a.sw - a.ox) - bw - 22 : W - bw - 4, by = H - bh - 6;
         a.full_stage([&] {
             a.frame(a.ox + bx, by, bw, bh, sel == 4 ? SDL_Color{90, 140, 255, 255} : SDL_Color{107, 58, 26, 255});
-            a.text(label, a.ox + bx + 4, by + 2, sel == 4 ? "blue" : "yellow", "left", f);
+            a.rect(a.ox + bx + 2, by + 2, iw + 4, ih + 2, {255, 255, 255, 255});
+            a.draw(icon, a.ox + bx + 4, by + 3, iw, ih);
+            a.text(label, a.ox + bx + iw + 10, by + (bh - th) / 2, sel == 4 ? "blue" : "yellow", "left", f);
         });
         a.hit(bx, by, bw, bh, [this] { sel = 4; }, [this, &a] { sel = 4; activate(a); });
     }
