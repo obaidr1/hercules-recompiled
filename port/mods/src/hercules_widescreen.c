@@ -178,35 +178,47 @@ static void on_panorama(struct CPUState* cpu, uint32_t address) {
     psx_mod_counter_add("hercules.widescreen.panorama", 1);
 }
 
-/* The Hydra arena (level 6) is drawn about 1.7 times as wide as high: its
- * rock wall ends there and the margins of a wider picture show the plain
- * backdrop. While that level runs, a wider aspect is narrowed to 16:10 (the
- * window keeps its size, the sides stay black) and given back afterwards --
- * also the one the player picks in the in-game menu meanwhile. */
+/* Two places keep a narrower picture than the player's aspect, given back
+ * afterwards (also one the player picks in the in-game menu meanwhile):
+ *  - the Hydra arena (level 6) is drawn about 1.7 times as wide as high: its
+ *    rock wall ends there and the margins of a wider picture show the plain
+ *    backdrop -> 16:10 at most (the sides stay black);
+ *  - TITLE's screens (story pictures, level names, LADEN, menus) are 4:3
+ *    pictures that would sit in an empty wide surface -> 4:3, so the present
+ *    letterboxes them (and PSX_PILLARBOX_FILL=mirror, set on Android, fills
+ *    the sides from the picture instead of black). */
 #define HYDRA_LEVEL 6
-static int s_hydra_narrowed;
-static uint32_t s_player_num, s_player_den;
+static int s_clamped;                       /* a narrower aspect of ours is on */
+static uint32_t s_clamp_num, s_clamp_den, s_player_num, s_player_den;
 
 static void on_vblank_hydra(void) {
-    const int in_level = psx_mod_read_word(HERC_E1_DECODE_SITE) == HERC_E1_DECODE_WORD &&
-                         (psx_mod_read_word(HERC_LEVEL & ~3u) >> (8u * (HERC_LEVEL & 3u)) & 0xFFu) == HYDRA_LEVEL;
+    const int engine1 = psx_mod_read_word(HERC_E1_DECODE_SITE) == HERC_E1_DECODE_WORD;
+    const int engine3 = psx_mod_read_word(HERC_E3_DECODE_SITE) == HERC_E3_DECODE_WORD;
+    const int title = psx_mod_read_word(HERC_TI_DECODE_SITE) == HERC_TI_DECODE_WORD;
+    const int level = (int)(psx_mod_read_word(HERC_LEVEL & ~3u) >> (8u * (HERC_LEVEL & 3u)) & 0xFFu);
+    uint32_t want_n = 0, want_d = 0;
+    if (title && !engine1 && !engine3) { want_n = 4; want_d = 3; }
+    else if (engine1 && level == HYDRA_LEVEL) { want_n = 16; want_d = 10; }
     uint32_t n = 0, d = 0;
     psx_mod_get_display_aspect(&n, &d);
-    if (in_level) {
-        if (s_hydra_narrowed && !(n == 16 && d == 10)) {    /* changed in the menu meanwhile */
-            s_player_num = n; s_player_den = d;
-            s_hydra_narrowed = 0;
+    if (s_clamped && !(n == s_clamp_num && d == s_clamp_den)) {   /* changed in the menu meanwhile */
+        s_player_num = n; s_player_den = d;
+        s_clamped = 0;
+    }
+    if (want_n) {
+        const uint32_t pn = s_clamped ? s_player_num : n, pd = s_clamped ? s_player_den : d;
+        if (!pd || pn * want_d <= pd * want_n) {                 /* the player's is not wider */
+            if (s_clamped && psx_mod_set_display_aspect_live(pn, pd)) s_clamped = 0;
+            return;
         }
-        if (!s_hydra_narrowed && d && n * 10u > d * 16u) {
-            s_player_num = n; s_player_den = d;
-            if (psx_mod_set_display_aspect_live(16, 10)) {
-                s_hydra_narrowed = 1;
-                psx_mod_counter_add("hercules.widescreen.hydra_narrowed", 1);
-            }
+        if (s_clamped && s_clamp_num == want_n && s_clamp_den == want_d) return;
+        if (!s_clamped) { s_player_num = n; s_player_den = d; }
+        if (psx_mod_set_display_aspect_live(want_n, want_d)) {
+            s_clamped = 1; s_clamp_num = want_n; s_clamp_den = want_d;
+            psx_mod_counter_add(want_n == 4 ? "hercules.widescreen.title_4_3" : "hercules.widescreen.hydra_narrowed", 1);
         }
-    } else if (s_hydra_narrowed) {
-        if (n == 16 && d == 10) (void)psx_mod_set_display_aspect_live(s_player_num, s_player_den);
-        s_hydra_narrowed = 0;
+    } else if (s_clamped) {
+        if (psx_mod_set_display_aspect_live(s_player_num, s_player_den)) s_clamped = 0;
     }
 }
 
