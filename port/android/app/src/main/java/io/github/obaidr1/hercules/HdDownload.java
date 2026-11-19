@@ -168,7 +168,10 @@ public final class HdDownload {
         if (!assets.containsKey(core) || !assets.containsKey(levels))
             throw new Failed("download", "no ready pack for " + serial);
         log(data, "pack variant " + variant);
-        String[] names = {core, levels};
+        // the levels' ST twins (HD for semi-transparent layers): an archive of
+        // their own in newer releases, optional
+        String st = "hd-" + serial + ("mobile".equals(variant) ? "-mobile" : "") + "-levels-st.tar";
+        String[] names = assets.containsKey(st) ? new String[] {core, levels, st} : new String[] {core, levels};
         long total = 0;
         for (String n : names) total += Long.parseLong(assets.get(n)[2]);
         File downloads = new File(data, "downloads");
@@ -197,6 +200,7 @@ public final class HdDownload {
         if (!new File(tmp, "replacements").isDirectory() || !new File(tmp, "config.yaml").exists())
             throw new Failed("download", "archives without config.yaml / replacements/");
         writeText(new File(tmp, MARKER), "{\"serial\": \"" + serial + "\", \"variant\": \"" + variant
+                  + (assets.containsKey(st) ? "\", \"levels_st\": \"" + assets.get(st)[1] : "")
                   + "\", \"core\": \"" + assets.get(core)[1]
                   + "\", \"levels\": \"" + assets.get(levels)[1] + "\"}");
         pack.getParentFile().mkdirs();

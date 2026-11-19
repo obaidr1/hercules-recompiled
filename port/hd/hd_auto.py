@@ -10,6 +10,8 @@ hercules/tools/hd_pack_release.py and listed with their SHA-256 in
 SHA256SUMS.txt there:
   hd-<serial>-core.tar.xz   sprites + HUD + config.yaml
   hd-<serial>-levels.tar    level textures (PNGs, no further compression)
+  hd-<serial>-levels-st.tar their ST twins (semi-transparent draws), optional:
+                            releases before it lack it, older versions skip it
   hd-<serial>-from-<other>.tar.xz
                             only what differs from the pack of <other>, used
                             when that pack, from this same release, is already
@@ -91,7 +93,7 @@ PHASES = [("python", 0.3), ("packages", 1.5), ("models", 0.4), ("build", 97.8)]
 DOWNLOAD_PHASES = [("download", 85.0), ("install", 15.0)]
 HD_API = os.environ.get("HERC_HD_API",
                         "https://api.github.com/repos/obaidr1/hercules-recompiled/releases/tags/hd-packs")
-DOWNLOAD_FREE_GB = 4  # levels.tar ~1.3 + unpacked pack ~1.8, with room
+DOWNLOAD_FREE_GB = 6  # levels ~1.3 + levels-st ~1.2 + unpacked pack ~3, with room
 DIFF_FREE_GB = 1      # the difference to another pack; the rest is hard links
 MARKER = "hd-release.json"
 FREE_GB = 6          # python + packages ~1.2, downloads ~0.4, work tree ~2.5, pack ~0.7
@@ -214,8 +216,11 @@ def release_assets():
 
 def release_marker(serial, assets):
     """What hd-release.json says for the full pack of serial in this release."""
-    return {"serial": serial, "core": assets[f"hd-{serial}-core.tar.xz"][1],
+    mark = {"serial": serial, "core": assets[f"hd-{serial}-core.tar.xz"][1],
             "levels": assets[f"hd-{serial}-levels.tar"][1]}
+    if f"hd-{serial}-levels-st.tar" in assets:
+        mark["levels_st"] = assets[f"hd-{serial}-levels-st.tar"][1]
+    return mark
 
 
 def plan_download(pack, assets):
@@ -228,6 +233,8 @@ def plan_download(pack, assets):
     full = [f"hd-{serial}-core.tar.xz", f"hd-{serial}-levels.tar"]
     if not all(n in assets for n in full):
         return None
+    if f"hd-{serial}-levels-st.tar" in assets:
+        full.append(f"hd-{serial}-levels-st.tar")
     best = None
     for other in sorted(pack.parent.iterdir()) if pack.parent.is_dir() else []:
         name = f"hd-{serial}-from-{other.name}.tar.xz"
