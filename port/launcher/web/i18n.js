@@ -41,7 +41,7 @@ const STR = {
     ingame: {
       hd_levels_next: "HD-LANDSCHAFT AB DEM NÄCHSTEN LEVEL",
       resume: "WEITERSPIELEN", save: "SPIEL SPEICHERN", load: "LETZTEN STAND LADEN", saved: "GESPEICHERT", nothing: "NOCH KEIN SPIELSTAND", quit: "ZUM LAUNCHER", quit_sure: "WIRKLICH? NOCHMAL DRÜCKEN", hint: "ESC ODER SELECT+START: MENÜ",
-      keys: ["PFEILTASTEN|BEWEGEN", "X  S  Z  A|X  ○  □  △", "Q  W  E  R|L1  R1  L2  R2", "ENTER|START", "SHIFT RECHTS|SELECT", "ESC|DIESES MENÜ  PAD: SELECT+START", "F7|SPIELSTÄNDE  PAD: SELECT+R1", "F8|ZURÜCKSPULEN  PAD: SELECT+R3", "TAB / F9|VORSPULEN HALTEN / AN-AUS", "F6|ZEILEN AN-AUS", "ALT+ENTER|VOLLBILD", "NUM + / -|LAUTSTÄRKE", "F3 / F4|STATISTIK / TEXTUREN"],
+      keys: ["PFEILTASTEN|BEWEGEN", "X  S  Z  A|X  ○  □  △", "Q  W  E  R|L1  R1  L2  R2", "ENTER|START", "SHIFT RECHTS|SELECT", "ESC|DIESES MENÜ  PAD: SELECT+START", "F7|SPIELSTÄNDE  PAD: SELECT+R1", "F8|ZURÜCKSPULEN  PAD: SELECT+R3", "TAB / F9|VORSPULEN HALTEN / AN-AUS", "F6|SCANLINES AN-AUS", "ALT+ENTER|VOLLBILD", "NUM + / -|LAUTSTÄRKE", "F3 / F4|STATISTIK / TEXTUREN"],
     },
     pages: {
       touch: "TOUCH", general: "ALLGEMEIN", pause: "PAUSE", keys: "TASTEN", hotkeys: "KÜRZEL", video: "BILD", hd: "HD-GRAFIKEN", gfx: "GRAFIK", filter: "FILTER", sound: "TON",
@@ -53,7 +53,7 @@ const STR = {
       preset: "STIL", hd_sprites: "HD FIGUREN", hd_levels: "HD LANDSCHAFT", hd_hud: "HD ANZEIGEN",
       texture_filtering: "TEXTUREN", antialiasing: "GLÄTTEN", perspective_texturing: "PERSPEKTIVE",
       geometry_correction: "GEOMETRIE", crt_sim: "RÖHRENBILD", crt_mask: "CRT-MASKE", crt_bloom: "CRT-LEUCHTEN",
-      scanlines: "ZEILEN", scanline_strength: "ZEILENSTÄRKE", crt_filter: "FARBEN", frequency: "SOUND",
+      scanlines: "SCANLINES", scanline_strength: "SCANLINE-STÄRKE", crt_filter: "FARBEN", frequency: "SOUND",
       spu_hq: "TONQUALITÄT", auto_skip_fmv: "VIDEOS", ntsc_speed: "TEMPO", hd_mobile: "HD ÜBER MOBILE DATEN", rewind: "ZURÜCKSPULEN", skip_intro: "INTRO", touch_show: "TOUCH-TASTEN", touch_size: "TASTENGRÖSSE", touch_alpha: "DECKKRAFT", touch_pos: "TASTENHÖHE",
     },
     val: { touch_low: "UNTEN", touch_mid: "MITTE",
