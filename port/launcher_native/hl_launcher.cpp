@@ -1824,6 +1824,7 @@ void App::play(int slot) {
     SDL_unsetenv_unsafe("PSX_LOAD_SLOT");
     if (slot >= 0) SDL_setenv_unsafe("PSX_LOAD_SLOT", std::to_string(slot).c_str(), 1);
     SDL_setenv_unsafe("PSX_HL_HOME", ctx.exe_dir.u8string().c_str(), 1);
+    SDL_setenv_unsafe("PSX_PILLARBOX_FILL", "mirror", 1);   // 4:3 screens: the sides continue the picture
     SDL_setenv_unsafe("PSX_KEYBINDS_INI", (ctx.exe_dir / "keybinds.ini").u8string().c_str(), 1);
     SDL_setenv_unsafe("PSX_CRT", ctx.store.b("crt_sim") ? "1" : "0", 1);
     SDL_setenv_unsafe("PSX_CRT_MASK", ctx.store.get("crt_mask").c_str(), 1);
@@ -2498,7 +2499,7 @@ void SplashScreen::render(App& a) {
         if (el >= kCredit) {
             const float u = std::min(1.0f, float(el - kCredit) / kFly), e = 1 - (1 - u) * (1 - u) * (1 - u);
             const float from = -a.ox - 120, x = from + (W / 2.0f - from) * e;
-            a.full_stage([&] { a.text("MADE BY OBAIDR1", a.ox + x, std::round(84 + lh / 2 + 31), "orange", "center", 0.8f); });
+            a.full_stage([&] { a.text("MADE BY OBAIDR1", a.ox + x, std::round(84 + lh / 2 + 44), "orange", "center", 0.8f); });
         }
     } else if (!a.art.bg["menu"].empty()) {
         a.backdrop(a.art.bg["menu"]);
