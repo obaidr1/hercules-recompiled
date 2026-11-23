@@ -58,6 +58,10 @@ SYMBOLS = [
     ("TI_QUEUE", "title", "data", 0x8007BD58),  # lui 0x8008 + lo -0x42A8
     ("TI_FLUSH_SITE", "title", "code", 0x8005464C),
     ("DRAW_SYNC", "main", "code", 0x800189E8),
+    # hercules_widescreen.c: the Hydra arena's column window (func_80045270)
+    ("ARENA_COUNT_SITE", "engine1", "code", 0x8004550C),
+    ("ARENA_START0_SITE", "engine1", "code", 0x800455BC),
+    ("ARENA_START1_SITE", "engine1", "code", 0x800455C8),
     # hercules_skip_intro.c / hercules_level_select.c
     ("TI_TASK0", "title", "data", 0x80065CB8),
     ("TI_INTRO_HANDLER", "title", "code", 0x8003EF94),
@@ -119,7 +123,8 @@ TOML_LISTS = {
                               ("engine1", 0x8004A050), ("engine3", 0x80046E04),
                               ("engine1", 0x8003D3B0), ("engine1", 0x8003D420), ("engine1", 0x8003D4AC),
                               ("engine1", 0x8003D5F4), ("engine3", 0x8003C27C), ("engine3", 0x8003C2EC),
-                              ("engine3", 0x8003C378), ("engine3", 0x8003C4C0), ("main", 0x800211E8)],
+                              ("engine3", 0x8003C378), ("engine3", 0x8003C4C0), ("main", 0x800211E8),
+                              ("engine1", 0x8004550C), ("engine1", 0x800455BC), ("engine1", 0x800455C8)],
     "screen_x_sites": [("engine1", 0x800461C0), ("engine1", 0x80046850),
                        ("engine1", 0x8003E6C8), ("engine3", 0x8003DAA8)],
     "slti_sites": [("engine1", 0x80046260), ("engine3", 0x80042FE4), ("engine3", 0x800432C4),
