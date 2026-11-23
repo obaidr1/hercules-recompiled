@@ -95,7 +95,7 @@ static const std::map<std::string, std::map<std::string, std::string>> kStrings 
         {"level_n", "EBENE {n}"},
         {"level_normal", "NORMALER START"},
         {"level_title", "WÄHLE DIE EBENE"},
-        {"levels.0", "WAHRER HELD"},
+        {"levels.0", "JUNGFRAUENRETTUNG FÜR ANFÄNGER"},
         {"levels.1", "DER HELDENPARCOURS"},
         {"levels.2", "IM WALD DER ZENTAUREN"},
         {"levels.3", "THEBEN ERLEBEN UND STERBEN"},

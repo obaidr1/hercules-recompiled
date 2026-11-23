@@ -732,7 +732,8 @@ int wide_numerator(const std::string& choice) {
 }
 
 void write_mod_state(const Ctx& c, const fs::path& chosen, bool new_game) {
-    const std::string level = new_game ? c.store.get("start_level") : "off";
+    std::string level = new_game ? c.store.get("start_level") : "off";
+    if (level == "0" || level == "4") level = "off";   // no longer offered (outside the run / not startable)
     const bool wide = c.store.get("aspect_ratio") != "4:3";
 #if defined(__ANDROID__)
     // HD off is really off on a phone: an (empty) pack keeps the runtime's
@@ -1241,7 +1242,14 @@ struct App {
         if (disc_art() && it != art.caption.end()) centered(it->second, y);
         else text_block(T(key), W / 2.0f, y, color, 300);
     }
+    // Level 1's title from its title card where we have it (levels.0: German
+    // and English); the disc's save-screen names (art.level_name) call it the
+    // gauntlet like level 2.
+    bool first_level_title(const std::string& lv) const {
+        return (lv == "off" || lv == "1") && (lang() == "de" || lang() == "en");
+    }
     std::string level_name(const std::string& lv) const {
+        if (first_level_title(lv)) return T("levels.0");
         const std::string k = (lv == "off" || lv == "1") ? "2" : lv;
         for (int i = 0; i < 10; ++i) if (k == kLevelKeys[i]) return T("levels." + std::to_string(i));
         return lv;
@@ -1499,7 +1507,7 @@ void MainMenu::render(App& a) {
     const std::string lv = a.ctx.store.get("start_level");
     if (lv != "off") {
         auto it = a.art.level_name.find(lv);
-        if (a.disc_art() && it != a.art.level_name.end()) a.centered(it->second, 6);
+        if (a.disc_art() && it != a.art.level_name.end() && !a.first_level_title(lv)) a.centered(it->second, 6);
         else a.text_block(a.level_name(lv), W / 2.0f, -5, "yellow", 300);
     }
     if (!a.hd_busy() && a.upd_newer) a.upd_line(225);
@@ -1519,8 +1527,16 @@ void MainMenu::activate(App& a) {
     else { a.refresh_states(); a.go(&g_load); }
 }
 
-const char* const kLevels[] = {"off", "0", "2", "3", "5", "6", "7", "8", "9", "10", "11"};
-const std::map<std::string, std::string> kFresco = {{"off", "6"}, {"0", "9"}, {"2", "5"}, {"3", "4"}, {"5", "1"},
+// The levels to start, in the game's numbers ("off" = a normal start = level 1);
+// shown as EBENE 1..10. Level 0 (outside the game's run) and 4 (cannot be
+// started) are left out.
+const char* const kLevels[] = {"off", "2", "3", "5", "6", "7", "8", "9", "10", "11"};
+constexpr int kLevelCount = int(std::size(kLevels));
+int level_index(const std::string& lv) {
+    for (int j = 0; j < kLevelCount; ++j) if (lv == kLevels[j] || (lv == "1" && j == 0)) return j;
+    return 0;
+}
+const std::map<std::string, std::string> kFresco = {{"off", "6"}, {"2", "5"}, {"3", "4"}, {"5", "1"},
                                                     {"6", "11"}, {"7", "2"}, {"8", "3"}, {"9", "10"}, {"10", "8"},
                                                     {"11", "7"}};
 
@@ -1542,9 +1558,9 @@ void LevelScreen::render(App& a) {
         SDL_SetTextureScaleMode(a.texture(fr->second), SDL_SCALEMODE_LINEAR);
         a.draw(fr->second, fx, fy, fw, fh);
     }
-    const std::string label = lv == "off" ? a.T("level_normal") : a.T("level_n", {{"n", lv}});
+    const std::string label = a.T("level_n", {{"n", std::to_string(level_index(lv) + 1)}});
     auto sp = a.art.level_name.find(lv == "off" ? "1" : lv);
-    if (a.disc_art() && sp != a.art.level_name.end()) {
+    if (a.disc_art() && sp != a.art.level_name.end() && !a.first_level_title(lv)) {
         a.centered(sp->second, 134);
         a.text(label, W / 2.0f, std::round(134 + sp->second.h - a.art.font.height * a.art.font.scale + 15 + 6), "yellow", "center");
     } else {
@@ -1565,9 +1581,9 @@ void LevelScreen::render(App& a) {
 }
 void LevelScreen::key(App& a, Key k) {
     const std::string cur = a.ctx.store.get("start_level");
-    int i = 0;
-    for (int j = 0; j < 11; ++j) if (cur == kLevels[j]) i = j;
-    if (k == Key::Left || k == Key::Right) a.set("start_level", kLevels[(i + (k == Key::Left ? 10 : 1)) % 11]);
+    const int i = level_index(cur);
+    if (k == Key::Left || k == Key::Right)
+        a.set("start_level", kLevels[(i + (k == Key::Left ? kLevelCount - 1 : 1)) % kLevelCount]);
     else if (k == Key::Ok) a.play(-1);
     else if (k == Key::Back) a.back();
 }
