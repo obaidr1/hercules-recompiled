@@ -974,7 +974,8 @@ bool load_art(const Disc& d, const std::string& release, Art& a, std::string* er
     const std::pair<const char*, int> caps[] = {{"load", 1}, {"empty", 31}, {"load_help", 35}};
     for (auto [k, n] : caps) if (s16.frames.count(n)) a.caption[k] = s16.frames[n].crop_alpha();
     if (s2.frames.count(1)) a.caption["back_help"] = s2.frames[1].crop_alpha();
-    const std::pair<const char*, int> names[] = {{"0", 16}, {"1", 17}, {"2", 17}, {"3", 18}, {"5", 19}, {"6", 20},
+    // the save screen's level names, one per level that can be saved (1, 2, 3, 5 .. 11)
+    const std::pair<const char*, int> names[] = {{"1", 16}, {"2", 17}, {"3", 18}, {"5", 19}, {"6", 20},
                                                  {"7", 21}, {"8", 22}, {"9", 23}, {"10", 24}, {"11", 25}};
     for (auto [k, n] : names) if (s16.frames.count(n)) a.level_name[k] = s16.frames[n].crop_alpha();
     pic("TI/LSG.0", 0, a.bg["sky"]);                       // Olympus in the clouds (splash)
@@ -1242,15 +1243,8 @@ struct App {
         if (disc_art() && it != art.caption.end()) centered(it->second, y);
         else text_block(T(key), W / 2.0f, y, color, 300);
     }
-    // Level 1's title from its title card where we have it (levels.0: German
-    // and English); the disc's save-screen names (art.level_name) call it the
-    // gauntlet like level 2.
-    bool first_level_title(const std::string& lv) const {
-        return (lv == "off" || lv == "1") && (lang() == "de" || lang() == "en");
-    }
     std::string level_name(const std::string& lv) const {
-        if (first_level_title(lv)) return T("levels.0");
-        const std::string k = (lv == "off" || lv == "1") ? "2" : lv;
+        const std::string k = lv == "off" ? "1" : lv;
         for (int i = 0; i < 10; ++i) if (k == kLevelKeys[i]) return T("levels." + std::to_string(i));
         return lv;
     }
@@ -1507,7 +1501,7 @@ void MainMenu::render(App& a) {
     const std::string lv = a.ctx.store.get("start_level");
     if (lv != "off") {
         auto it = a.art.level_name.find(lv);
-        if (a.disc_art() && it != a.art.level_name.end() && !a.first_level_title(lv)) a.centered(it->second, 6);
+        if (a.disc_art() && it != a.art.level_name.end()) a.centered(it->second, 6);
         else a.text_block(a.level_name(lv), W / 2.0f, -5, "yellow", 300);
     }
     if (!a.hd_busy() && a.upd_newer) a.upd_line(225);
@@ -1560,19 +1554,32 @@ void LevelScreen::render(App& a) {
     }
     const std::string label = a.T("level_n", {{"n", std::to_string(level_index(lv) + 1)}});
     auto sp = a.art.level_name.find(lv == "off" ? "1" : lv);
-    if (a.disc_art() && sp != a.art.level_name.end() && !a.first_level_title(lv)) {
+    if (a.disc_art() && sp != a.art.level_name.end()) {
         a.centered(sp->second, 134);
         a.text(label, W / 2.0f, std::round(134 + sp->second.h - a.art.font.height * a.art.font.scale + 15 + 6), "yellow", "center");
     } else {
         const float h = a.text_block(a.level_name(lv), W / 2.0f, 130, "yellow", 200);
         a.text(label, W / 2.0f, 130 + h + 2, "yellow", "center");
     }
+#if defined(__ANDROID__)
+    // touch: the arrows well away from the picture (a finger meant for one
+    // must not start the level), Megara moved out into the wide screen's side
+    const float shift = std::min(a.ox, 70.0f);
+    if (!a.art.meg.empty())
+        a.full_stage([&] { a.draw(a.art.meg[a.anim(a.art.meg.size(), 6)], a.ox + 22 - shift, 96); });
+    a.text("<", 64, 68, "blue");
+    a.text(">", 250, 68, "blue");
+    a.hit(44, 28, 44, 102, [] {}, [this, &a] { key(a, Key::Left); });
+    a.hit(234, 28, 44, 102, [] {}, [this, &a] { key(a, Key::Right); });
+    a.hit(104, 28, 112, 102, [] {}, [this, &a] { key(a, Key::Ok); });
+#else
     if (!a.art.meg.empty()) a.draw(a.art.meg[a.anim(a.art.meg.size(), 6)], 22, 96);
     a.text("<", 84, 68, "blue");
     a.text(">", 228, 68, "blue");
     a.hit(70, 28, 30, 102, [] {}, [this, &a] { key(a, Key::Left); });
     a.hit(222, 28, 30, 102, [] {}, [this, &a] { key(a, Key::Right); });
     a.hit(96, 28, 128, 102, [] {}, [this, &a] { key(a, Key::Ok); });
+#endif
 #if defined(__ANDROID__)
     a.text_block(a.T("touch.help_levels"), W / 2.0f, 220, "yellow", 300);
 #else

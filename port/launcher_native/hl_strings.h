@@ -13,7 +13,7 @@ static const LangName kLangs[] = {
     {"es", "ESPAÑOL"},
     {"it", "ITALIANO"},
 };
-static const char* const kLevelKeys[] = {"0", "2", "3", "5", "6", "7", "8", "9", "10", "11"};
+static const char* const kLevelKeys[] = {"1", "2", "3", "5", "6", "7", "8", "9", "10", "11"};
 
 // language -> key (dotted path, lists as .0 .1 ...) -> text
 static const std::map<std::string, std::map<std::string, std::string>> kStrings = {
@@ -95,7 +95,7 @@ static const std::map<std::string, std::map<std::string, std::string>> kStrings 
         {"level_n", "EBENE {n}"},
         {"level_normal", "NORMALER START"},
         {"level_title", "WÄHLE DIE EBENE"},
-        {"levels.0", "JUNGFRAUENRETTUNG FÜR ANFÄNGER"},
+        {"levels.0", "WAHRER HELD"},
         {"levels.1", "DER HELDENPARCOURS"},
         {"levels.2", "IM WALD DER ZENTAUREN"},
         {"levels.3", "THEBEN ERLEBEN UND STERBEN"},

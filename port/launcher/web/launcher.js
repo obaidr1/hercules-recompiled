@@ -159,7 +159,7 @@ function caption(sprite, key, y, color = "yellow") {
   if (lang() === "de" && sprite) centered(sprite, y);
   else textBlock(T(key), W / 2, y, color, 300);
 }
-function levelName(lv) { return STR[lang()].levels[LEVEL_KEYS.indexOf(lv === "off" || lv === "1" ? "2" : lv)]; }
+function levelName(lv) { return STR[lang()].levels[LEVEL_KEYS.indexOf(lv === "off" ? "1" : lv)]; }
 function fmtTime(t) {
   const d = new Date(t * 1000), p = n => String(n).padStart(2, "0");
   const date = lang() === "de" ? `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()}`
