@@ -39,9 +39,10 @@ strict = true
 # ENGINE1 / ENGINE3 / TITLE; hercules.widescreen (mods/src/hercules_widescreen.c):
 # HUD sprite helper tag stores 0x8004A050 (ENGINE1) and 0x80046E04 (ENGINE3),
 # backdrop column loop in func_8003D348 (ENGINE1) / func_8003C214 (ENGINE3),
-# panorama sky builders in OV2 / OV8 / OV9.
+# panorama sky builders in OV2 / OV8 / OV9, the Hydra arena's column window
+# in func_80045270 (ENGINE1).
 mod_function_entry_funcs = ["0x80040250", "0x8003F660", "0x80054638", "0x800688D8", "0x800687B0", "0x800753A8"]
-mod_instruction_sites = ["0x8003FD90", "0x8003F1A0", "0x80054178", "0x8004A064", "0x80046E18", "0x8003D3C4", "0x8003D434", "0x8003D4C0", "0x8003D608", "0x8003C290", "0x8003C300", "0x8003C38C", "0x8003C4D4", "0x800211E8"]
+mod_instruction_sites = ["0x8003FD90", "0x8003F1A0", "0x80054178", "0x8004A064", "0x80046E18", "0x8003D3C4", "0x8003D434", "0x8003D4C0", "0x8003D608", "0x8003C290", "0x8003C300", "0x8003C38C", "0x8003C4D4", "0x800211E8", "0x80045520", "0x800455D0", "0x800455DC"]
 
 [runtime]
 window_title = "Hercules Recompiled"

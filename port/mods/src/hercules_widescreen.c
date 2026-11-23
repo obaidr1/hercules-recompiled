@@ -211,16 +211,48 @@ static void on_panorama(struct CPUState* cpu, uint32_t address) {
     psx_mod_counter_add("hercules.widescreen.panorama", 1);
 }
 
-/* Two places keep a narrower picture than the player's aspect, given back
- * afterwards (also one the player picks in the in-game menu meanwhile):
- *  - the Hydra arena (level 6) is drawn about 1.7 times as wide as high: its
- *    rock wall ends there and the margins of a wider picture show the plain
- *    backdrop -> 16:10 at most (the sides stay black);
+/* Hydra arena (level 6): the rock wall is the landscape layer in its
+ * round-arena mode (func_80045270 with D_80073BF4 != 0): the ring has 64
+ * columns and the column loop draws a fixed window of 32 of them, starting at
+ * 16 - t2 (sp+0x10 / sp+0x14, stored at 0x800455BC / 0x800455C8) for 0x20
+ * columns (sp+0x18 / sp+0x1C, 0x8004550C). The bound tests the widescreen
+ * cull widens are not used in this mode, so a wider picture showed the plain
+ * backdrop where the 20:9 view cone meets the ring beyond those 32 columns.
+ * While the margin is open the window starts ARENA_EXTRA columns earlier and
+ * is twice that longer. Only drawing changes; collision and play are untouched. */
+#define HYDRA_LEVEL 6
+#define SW_V0_1C_SP 0xAFA2001Cu
+#define SW_V0_10_SP 0xAFA20010u
+#define SW_V0_14_SP 0xAFA20014u
+#define ARENA_COLS 0x20u
+
+static int hydra_scene(void) {
+    const int engine1 = psx_mod_read_word(HERC_E1_DECODE_SITE) == HERC_E1_DECODE_WORD;
+    const int level = (int)(psx_mod_read_word(HERC_LEVEL & ~3u) >> (8u * (HERC_LEVEL & 3u)) & 0xFFu);
+    return engine1 && level == HYDRA_LEVEL;
+}
+/* 6 columns per side cover 21:9 (4 left a thin strip at its right edge). */
+#define ARENA_EXTRA 6
+static int arena_extra_cols(void) {
+    return psx_mod_widescreen_view_x_margin() > 0 && hydra_scene() ? ARENA_EXTRA : 0;
+}
+static void on_arena_count(struct CPUState* cpu, uint32_t address) {
+    (void)address;
+    const int k = arena_extra_cols();
+    if (k > 0 && cpu->gpr[2] == ARENA_COLS) cpu->gpr[2] = ARENA_COLS + 2u * (uint32_t)k;
+}
+static void on_arena_start(struct CPUState* cpu, uint32_t address) {
+    (void)address;
+    const int k = arena_extra_cols();
+    if (k > 0) cpu->gpr[2] -= (uint32_t)k;
+}
+
+/* TITLE's screens keep a narrower picture than the player's aspect, given
+ * back afterwards (also one the player picks in the in-game menu meanwhile):
  *  - TITLE's screens (story pictures, level names, LADEN, menus) are 4:3
  *    pictures that would sit in an empty wide surface -> 4:3, so the present
  *    letterboxes them (and PSX_PILLARBOX_FILL=mirror, set on Android, fills
  *    the sides from the picture instead of black). */
-#define HYDRA_LEVEL 6
 static int s_clamped;                       /* a narrower aspect of ours is on */
 static uint32_t s_clamp_num, s_clamp_den, s_player_num, s_player_den;
 
@@ -228,10 +260,8 @@ static void on_vblank_hydra(void) {
     const int engine1 = psx_mod_read_word(HERC_E1_DECODE_SITE) == HERC_E1_DECODE_WORD;
     const int engine3 = psx_mod_read_word(HERC_E3_DECODE_SITE) == HERC_E3_DECODE_WORD;
     const int title = psx_mod_read_word(HERC_TI_DECODE_SITE) == HERC_TI_DECODE_WORD;
-    const int level = (int)(psx_mod_read_word(HERC_LEVEL & ~3u) >> (8u * (HERC_LEVEL & 3u)) & 0xFFu);
     uint32_t want_n = 0, want_d = 0;
     if (title && !engine1 && !engine3) { want_n = 4; want_d = 3; }
-    else if (engine1 && level == HYDRA_LEVEL) { want_n = 16; want_d = 10; }
     uint32_t n = 0, d = 0;
     psx_mod_get_display_aspect(&n, &d);
     if (s_clamped && !(n == s_clamp_num && d == s_clamp_den)) {   /* changed in the menu meanwhile */
@@ -271,4 +301,7 @@ PSX_MOD_CONSTRUCTOR(hercules_register_widescreen) {
     for (uint32_t i = 0; i < PANORAMA_COUNT; i++)
         (void)psx_mod_register_function_entry_plugin("hercules.widescreen", k_panoramas[i].func,
                                                      on_panorama);
+    (void)psx_mod_register_instruction_plugin("hercules.widescreen", HERC_ARENA_COUNT_SITE, SW_V0_1C_SP, on_arena_count);
+    (void)psx_mod_register_instruction_plugin("hercules.widescreen", HERC_ARENA_START0_SITE, SW_V0_10_SP, on_arena_start);
+    (void)psx_mod_register_instruction_plugin("hercules.widescreen", HERC_ARENA_START1_SITE, SW_V0_14_SP, on_arena_start);
 }
