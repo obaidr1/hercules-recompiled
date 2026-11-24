@@ -178,7 +178,7 @@ const Setting kSettings[] = {
     {"scanline_strength", "f", "0.35"}, {"perspective_texturing", "b", "false"},
     {"geometry_correction", "b", "false"}, {"auto_skip_fmv", "b", "false"}, {"rewind", "b", kRewindDefault},
     {"frequency", "i", "48000"}, {"spu_hq", "b", "true"}, {"hd_sprites", "b", "true"},
-    {"hd_levels", "b", "true"}, {"hd_hud", "b", "true"}, {"start_level", "s", "off"},
+    {"hd_levels", "b", "true"}, {"hd_hud", "b", "true"}, {"hero_style", "s", "redraw"}, {"start_level", "s", "off"},
     {"crt_sim", "b", "false"}, {"crt_mask", "f", "0.5"}, {"crt_bloom", "f", "0.35"},
     {"skip_intro", "b", "true"}, {"skip_memcard", "b", "true"}, {"language", "s", ""}, {"fast_cd", "b", "true"},
     {"updates", "b", "true"}, {"frame_blend", "s", "off"}, {"ntsc_speed", "b", "true"}, {"hd_mobile", "b", "false"},
@@ -192,11 +192,11 @@ const char* const kVideoKeys[] = {"internal_resolution", "window_width", "fullsc
 const std::map<std::string, std::map<std::string, std::string>> kPresets = {
     {"original", {{"internal_resolution", "native"}, {"texture_filtering", "nearest"}, {"antialiasing", "false"},
                   {"crt_filter", "crt"}, {"scanlines", "true"}, {"crt_sim", "true"}, {"scanline_strength", "0.35"},
-                  {"hd_sprites", "false"}, {"hd_levels", "false"}, {"hd_hud", "false"},
+                  {"hd_sprites", "false"}, {"hero_style", "original"}, {"hd_levels", "false"}, {"hd_hud", "false"},
                   {"perspective_texturing", "false"}}},
     {"hd", {{"internal_resolution", "1080p"}, {"texture_filtering", "nearest"}, {"antialiasing", "false"},
             {"crt_filter", "raw"}, {"scanlines", "false"}, {"crt_sim", "false"},
-            {"hd_sprites", "true"}, {"hd_levels", "true"}, {"hd_hud", "true"}}},
+            {"hd_sprites", "true"}, {"hero_style", "redraw"}, {"hd_levels", "true"}, {"hd_hud", "true"}}},
 };
 
 const Setting* setting(const std::string& key) {
@@ -275,58 +275,58 @@ bool pack_complete(const fs::path& base) {
 
 std::vector<std::string> chosen_parts(const Ctx& c) {
     std::vector<std::string> p;
-    if (c.store.b("hd_sprites")) p.push_back("sprites");
+    if (c.store.get("hero_style") != "original") p.push_back("sprites");   // FIGUREN: original / hd / redraw
     if (c.store.b("hd_levels")) p.push_back("levels");
     if (c.store.b("hd_hud")) p.push_back("hud");
     return p;
 }
 
-void link_tree(const fs::path& src, const fs::path& dst) {
-    std::error_code ec;
-    fs::create_directories(dst, ec);
-    for (auto it = fs::recursive_directory_iterator(src, ec); it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        const fs::path t = dst / fs::relative(it->path(), src, ec);
-        if (it->is_directory(ec)) { fs::create_directories(t, ec); continue; }
-        fs::create_hard_link(it->path(), t, ec);
-        if (ec) { ec.clear(); fs::copy_file(it->path(), t, fs::copy_options::overwrite_existing, ec); }
-    }
+// Hercules' own sprite folders (his blocks; sprite_texpack.py writes them).
+// The pack's replacements/sprites hold the HD upscale built from the disc; an
+// AI redraw of them can sit in <pack>/variants/hero-redraw/<SDx>/<file>.
+const char* const kHeroDirs[] = {"SD1/S1_1", "SD1/S1_4", "SD3/S3_1", "SD4/S4_1"};
+
+// "hd" (pack as built), "redraw" (needs variants/hero-redraw, else "hd") or
+// "original" (no sprite images: the disc's pixels)
+std::string hero_style(const Ctx& c) {
+    const std::string v = c.store.get("hero_style");
+    if (v == "original") return v;
+    if (v == "redraw" && fs::is_directory(pack_base(c) / "variants" / "hero-redraw")) return v;
+    return "hd";
 }
 
-// The pack folder for the chosen HD parts; a subset is a hard-linked copy of
-// the full pack (as launcher/hercules_launcher.py build_variant does).
+// The pack folder for the chosen HD parts and character style. The full pack
+// as built is used as is; any other choice is a view: a small folder with a
+// layers.txt (base pack, folders left out, folders added) that the runtime's
+// texture pack loader reads, so nothing is copied and switching is instant.
 fs::path pack_for(const Ctx& c) {
     const fs::path base = pack_base(c);
     const auto parts = chosen_parts(c);
     if (parts.empty() || !pack_complete(base)) return {};
+    const bool sprites = std::find(parts.begin(), parts.end(), "sprites") != parts.end();
+    const std::string style = sprites ? hero_style(c) : "hd";
     std::vector<std::string> present;
     for (const char* p : {"sprites", "levels", "hud"})
         if (fs::is_directory(base / "replacements" / p)) present.push_back(p);
     bool all = true;
     for (const auto& p : present) all &= std::find(parts.begin(), parts.end(), p) != parts.end();
-    if (all) return base;
-    std::string name = c.id + ".launcher-";
+    if (all && style == "hd") return base;
+    std::string name = c.id + ".view-";
     for (size_t i = 0; i < parts.size(); ++i) name += (i ? "+" : "") + parts[i];
-    const fs::path variant = base.parent_path() / name;
-    std::string stamp;
-    for (const auto& p : parts) {
-        std::error_code ec;
-        const auto t = fs::last_write_time(base / "replacements" / p, ec);
-        stamp += p + ":" + std::to_string(ec ? 0LL : (long long)t.time_since_epoch().count()) + ";";
-    }
-    if (read_text(variant / "launcher-source.txt") != stamp) {
-        std::error_code ec;
-        const fs::path tmp = variant.string() + ".tmp";
-        fs::remove_all(tmp, ec);
-        fs::create_directories(tmp / "replacements", ec);
-        fs::create_directories(tmp / "dumps", ec);
-        fs::copy_file(base / "config.yaml", tmp / "config.yaml", fs::copy_options::overwrite_existing, ec);
-        for (const auto& p : parts)
-            if (fs::is_directory(base / "replacements" / p)) link_tree(base / "replacements" / p, tmp / "replacements" / p);
-        write_atomic(tmp / "launcher-source.txt", stamp);
-        fs::remove_all(variant, ec);
-        fs::rename(tmp, variant, ec);
-    }
-    return variant;
+    if (style != "hd") name += "-" + style;
+    const fs::path view = base.parent_path() / name;
+    std::string t = "# written by the launcher: " + name + "\nbase " + base.generic_u8string() + "\n";
+    for (const auto& p : present)
+        if (std::find(parts.begin(), parts.end(), p) == parts.end()) t += "skip " + p + "\n";
+    if (style == "redraw")
+        for (const char* h : kHeroDirs) {
+            t += std::string("skip sprites/") + h + "\n";
+            t += "add " + (base / "variants" / "hero-redraw" / h).generic_u8string() + "\n";
+        }
+    std::error_code ec;
+    fs::create_directories(view / "dumps", ec);
+    if (read_text(view / "layers.txt") != t) write_atomic(view / "layers.txt", t);
+    return view;
 }
 
 // ------------------------------------------------------------- HD build
@@ -1630,7 +1630,8 @@ std::vector<std::pair<std::string, std::vector<Row>>> all_pages() {
                    {"vsync", {{"on", "on"}, {"adaptive", "adaptive"}, {"vrr", "=VRR"}, {"off", "off"}}},
                    {"preset", {{"original", "p_original"}, {"hd", "p_hd"}, {"custom", "p_custom"}}}}},
         // frame_blend ("off"/"linear"/"adaptive") is hidden until CRT and overlays work with it
-        {"hd", {{"hd_build", {}}, {"hd_mobile", kOnOff}, {"hd_sprites", kOnOff}, {"hd_levels", kOnOff},
+        {"hd", {{"hd_build", {}}, {"hd_mobile", kOnOff}, {"hero_style", {{"original", "hero_orig"}, {"hd", "hero_hd"}, {"redraw", "hero_redraw"}}},
+                {"hd_levels", kOnOff},
                 {"hd_hud", kOnOff}}},
         {"gfx", {{"texture_filtering", {{"nearest", "sharp"}, {"bilinear", "soft"}, {"xbr", "=XBR"}}},
                  {"antialiasing", kOnOff}, {"perspective_texturing", kOnOff}, {"geometry_correction", kOnOff}}},
@@ -3042,7 +3043,7 @@ std::vector<MPage> menu_pages() {
     }
     MPage gfx{"gfx", {}};
     if (hd_pack_ready(m.ctx))
-        for (const char* k : {"hd_sprites", "hd_levels", "hd_hud"}) gfx.rows.push_back(from_launcher(k));
+        for (const char* k : {"hero_style", "hd_levels", "hd_hud"}) gfx.rows.push_back(from_launcher(k));
     for (const char* k : {"texture_filtering", "aspect_ratio"}) gfx.rows.push_back(from_launcher(k));
 #if !defined(__ANDROID__)                        // always fullscreen on a phone
     gfx.rows.push_back({"fullscreen", {{"0", "window"}, {"1", "full"}}});
@@ -3101,7 +3102,7 @@ void apply(const std::string& key) {
                             std::atoi(st.get("touch_alpha").c_str()), st.get("touch_pos") == "mid");
         return;
     }
-    if (key == "hd_sprites" || key == "hd_levels" || key == "hd_hud") {
+    if (key == "hd_sprites" || key == "hd_levels" || key == "hd_hud" || key == "hero_style") {
         if (key == "hd_levels") m.levels_note = st.b("hd_levels");
         const fs::path pack = pack_for(m.ctx);
         psx_host_set_hd_pack(pack.empty() ? "" : pack.u8string().c_str());
