@@ -53,6 +53,10 @@ overlay_cache = true
 renderer = "opengl"
 aspect_ratio = "4:3"
 internal_resolution = "1080p"
+# GEOMETRIE (PGXP): dataflow-tracked vertices only. The position cache gave
+# CPU-built 2D polygons (Pegasus' wing pieces in level 9) unrelated 3D
+# fractions, so neighbouring pieces split with dark cracks.
+pgxp_position_fallback = false
 
 [controller]
 default_mode = "digital"
