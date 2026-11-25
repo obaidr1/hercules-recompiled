@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <random>
 #include <set>
@@ -26,6 +27,7 @@
 #include <vector>
 
 #include "hl_data.h"
+#include "texture_image_decode.h"
 #include "hl_strings.h"
 #include "psx_game_launcher.h"
 #include "touch_pad.h"   /* psx_android_haptic */
@@ -849,6 +851,11 @@ struct Art {
     std::map<std::string, Image> bg;                  // menu room beams plaster plaster2
     std::map<std::string, Image> fresco;               // "1".."11"
     std::vector<Image> menu, muse_a, muse_b, muse_c, meg;
+    // the muses' frame numbers in their sprite files (SD4/S4.5, S4.8, S4.15), and
+    // their CARTOON redraws (4x, from the pack's variants/hero-redraw/launcher)
+    std::vector<int> muse_a_id, muse_b_id, muse_c_id;
+    std::map<const Image*, Image> hd;
+    std::string hd_for;                                // the style + pack the hd map was loaded for
     std::map<std::string, Image> caption, level_name;
     // the start splash (Android): the logo cut out of the menu picture, and
     // Hercules on Pegasus from the flying level's sprites (SD1/S1.48)
@@ -963,10 +970,10 @@ bool load_art(const Disc& d, const std::string& release, Art& a, std::string* er
         !sprites("SD4/S4.16", s16))
         return false;
     for (int f = 2; f <= 5; ++f) if (s1.frames.count(f)) a.menu.push_back(s1.frames[f]);
-    auto tall = [](SpriteFrames& sf, std::vector<Image>& out) {
-        for (int k : sf.order()) if (sf.frames[k].h >= 120) out.push_back(sf.frames[k]);
+    auto tall = [](SpriteFrames& sf, std::vector<Image>& out, std::vector<int>& ids) {
+        for (int k : sf.order()) if (sf.frames[k].h >= 120) { out.push_back(sf.frames[k]); ids.push_back(k); }
     };
-    tall(s5, a.muse_a); tall(s8, a.muse_b); tall(s15, a.muse_c);
+    tall(s5, a.muse_a, a.muse_a_id); tall(s8, a.muse_b, a.muse_b_id); tall(s15, a.muse_c, a.muse_c_id);
     {
         const auto ord = s3.order();
         for (size_t i = 1; i < ord.size() && i < 25; ++i) a.meg.push_back(s3.frames[ord[i]]);
@@ -990,6 +997,37 @@ bool load_art(const Disc& d, const std::string& release, Art& a, std::string* er
     }
     if (!d.read("STP/STP1.", b) || !build_font(b, a.font, err, release)) return false;
     return true;
+}
+
+// The launcher's muses in the CARTOON style: 4x redraws of the disc frames,
+// <pack>/variants/hero-redraw/launcher/SD4/S4_<n>/fNNNN.png. Loaded when the
+// style (or pack) changes; frames without a redraw keep the disc pixels.
+void load_hd_muses(const Ctx& c, Art& a) {
+    const std::string key = hero_style(c) + "|" + pack_base(c).u8string();
+    if (a.hd_for == key) return;
+    a.hd_for = key;
+    a.hd.clear();
+    if (hero_style(c) != "redraw") return;
+    const fs::path dir = pack_base(c) / "variants" / "hero-redraw" / "launcher" / "SD4";
+    auto load = [&](const char* sheet, const std::vector<Image>& sd, const std::vector<int>& ids) {
+        for (size_t i = 0; i < sd.size() && i < ids.size(); ++i) {
+            char name[16];
+            std::snprintf(name, sizeof name, "f%04d.png", ids[i]);
+            std::ifstream f(dir / sheet / name, std::ios::binary);
+            if (!f) continue;
+            const std::vector<uint8_t> enc((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            DecodedTextureImage img;
+            std::string err;
+            if (!texture_image_decode(enc.data(), enc.size(), TEXTURE_IMAGE_DEFAULT_DECODED_BUDGET, img, err)) continue;
+            if (img.width != uint32_t(sd[i].w * SC) || img.height != uint32_t(sd[i].h * SC)) continue;
+            Image hd = Image::make(int(img.width), int(img.height));
+            hd.rgba = std::move(img.rgba);
+            a.hd[&sd[i]] = std::move(hd);
+        }
+    };
+    load("S4_5", a.muse_a, a.muse_a_id);
+    load("S4_8", a.muse_b, a.muse_b_id);
+    load("S4_15", a.muse_c, a.muse_c_id);
 }
 
 // ---------------------------------------------------------------- the app
@@ -1404,11 +1442,16 @@ void MainMenu::render(App& a) {
     // the muses move out towards the screen edges.
     a.backdrop(a.art.bg["menu"]);
     const float spread = a.ox * 0.55f;            // how far the muses move out (wide stage)
+    if (a.art.hd_for != hero_style(a.ctx) + "|" + pack_base(a.ctx).u8string())
+        for (auto& [sd, hd] : a.art.hd) a.forget(hd);   // textures are cached by image address
+    load_hd_muses(a.ctx, a.art);
     auto muse = [&](std::vector<Image>& f, float x, float y, float fps, bool flip = false, int offset = 0) {
         if (f.empty()) return;
-        const Image& im = f[(a.anim(f.size(), fps) + offset) % f.size()];
-        if (spread <= 0) { a.draw(im, x, y, -1, -1, flip); return; }
-        a.full_stage([&] { a.draw(im, a.ox + x + (x < W / 2 ? -spread : spread), y, -1, -1, flip); });
+        const Image& sd = f[(a.anim(f.size(), fps) + offset) % f.size()];
+        const auto hd = a.art.hd.find(&sd);
+        const Image& im = hd != a.art.hd.end() ? hd->second : sd;   // CARTOON: the redraw, same place and size
+        if (spread <= 0) { a.draw(im, x, y, float(sd.w), float(sd.h), flip); return; }
+        a.full_stage([&] { a.draw(im, a.ox + x + (x < W / 2 ? -spread : spread), y, float(sd.w), float(sd.h), flip); });
     };
     muse(a.art.muse_a, 6, 100, 7); muse(a.art.muse_b, 40, 104, 6);
     muse(a.art.muse_c, 258, 100, 7); muse(a.art.muse_a, 224, 104, 5, true, 3);
