@@ -1451,6 +1451,12 @@ void MainMenu::render(App& a) {
         const Image& sd = f[(a.anim(f.size(), fps) + offset) % f.size()];
         const auto hd = a.art.hd.find(&sd);
         const Image& im = hd != a.art.hd.end() ? hd->second : sd;   // CARTOON: the redraw, same place and size
+        // Place every frame by its anchor (like the game), relative to the
+        // first frame's: the frames differ in size, by the top-left corner
+        // the muse would bob up and down and sideways.
+        const Image& f0 = f.front();
+        x -= flip ? float((sd.w - sd.ax) - (f0.w - f0.ax)) : float(sd.ax - f0.ax);
+        y -= float(sd.ay - f0.ay);
         if (spread <= 0) { a.draw(im, x, y, float(sd.w), float(sd.h), flip); return; }
         a.full_stage([&] { a.draw(im, a.ox + x + (x < W / 2 ? -spread : spread), y, float(sd.w), float(sd.h), flip); });
     };
