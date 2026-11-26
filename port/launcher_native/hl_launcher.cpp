@@ -286,7 +286,8 @@ std::vector<std::string> chosen_parts(const Ctx& c) {
 // Hercules' own sprite folders (his blocks; sprite_texpack.py writes them).
 // The pack's replacements/sprites hold the HD upscale built from the disc; an
 // AI redraw of them can sit in <pack>/variants/hero-redraw/<SDx>/<file>.
-const char* const kHeroDirs[] = {"SD1/S1_1", "SD1/S1_4", "SD3/S3_1", "SD4/S4_1"};
+// SD4/S4_5, S4_8, S4_15 = the muses on the level cards (same frames as the launcher's); SD1/S1_77 = Medusa
+const char* const kHeroDirs[] = {"SD1/S1_1", "SD1/S1_4", "SD3/S3_1", "SD4/S4_1", "SD4/S4_5", "SD4/S4_8", "SD4/S4_15", "SD1/S1_77"};
 
 // "hd" (pack as built), "redraw" (needs variants/hero-redraw, else "hd") or
 // "original" (no sprite images: the disc's pixels)
