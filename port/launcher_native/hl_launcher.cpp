@@ -1913,7 +1913,7 @@ void App::play(int slot) {
     SDL_unsetenv_unsafe("PSX_LOAD_SLOT");
     if (slot >= 0) SDL_setenv_unsafe("PSX_LOAD_SLOT", std::to_string(slot).c_str(), 1);
     SDL_setenv_unsafe("PSX_HL_HOME", ctx.exe_dir.u8string().c_str(), 1);
-    SDL_setenv_unsafe("PSX_PILLARBOX_FILL", "tile", 1);   // 4:3 screens: the outer 10 columns copied side by side to the edge (never mirrored)
+    SDL_setenv_unsafe("PSX_PILLARBOX_FILL", "bg", 1);   // 4:3 screens: the background alone, mirrored once to each side (sprites/text stay in the middle)
     SDL_setenv_unsafe("PSX_KEYBINDS_INI", (ctx.exe_dir / "keybinds.ini").u8string().c_str(), 1);
     SDL_setenv_unsafe("PSX_CRT", ctx.store.b("crt_sim") ? "1" : "0", 1);
     SDL_setenv_unsafe("PSX_CRT_MASK", ctx.store.get("crt_mask").c_str(), 1);
