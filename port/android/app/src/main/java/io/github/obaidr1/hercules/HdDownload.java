@@ -143,9 +143,19 @@ public final class HdDownload {
         progressFile = new File(data, "progress.json");
         progress("download", 0, "running", null, true);
         try {
-            install(api, serial, pack, data);
+            boolean have = new File(pack, MARKER).exists() && new File(pack, "config.yaml").exists();
+            if (!have) {
+                install(api, serial, pack, data);
+                log(data, "HD pack " + serial + " installed");
+                try {
+                    installCartoon(api, serial, pack, data);
+                } catch (Failed f) {                       // the HD pack stands on its own
+                    log(data, "CARTOON sprites: " + f.getMessage());
+                }
+            } else {
+                installCartoon(api, serial, pack, data);   // the pack is there: only the CARTOON sprites
+            }
             progress("install", 1, "done", null, true);
-            log(data, "HD pack " + serial + " installed");
         } catch (Failed f) {
             log(data, "failed: " + f.getMessage());
             progress("download", 0, cancel ? "stopped" : "failed", f.code, true);
@@ -209,6 +219,50 @@ public final class HdDownload {
         if (pack.exists() && !pack.renameTo(old)) throw new Failed("disk", "cannot move " + pack);
         if (!tmp.renameTo(pack)) throw new Failed("disk", "cannot install " + pack);
         deleteTree(old);
+    }
+
+    // The CARTOON sprites: cartoon-<serial>.tar (variants/hero-redraw/...) into
+    // <pack>/variants/hero-redraw. <pack>/cartoon-release.json says it is settled
+    // (installed, or {"none": true} when the release has none for this disc).
+    private static final String CARTOON_MARK = "cartoon-release.json";
+
+    private static void installCartoon(String api, String serial, File pack, File data) throws Failed {
+        waitForNetwork();
+        Map<String, String[]> assets = releaseAssets(api);
+        String name = "cartoon-" + serial + ".tar";
+        File mark = new File(pack, CARTOON_MARK), dst = new File(pack, "variants/hero-redraw");
+        if (!assets.containsKey(name)) { writeText(mark, "{\"none\": true}"); return; }
+        String[] a = assets.get(name);
+        long size = Long.parseLong(a[2]);
+        if (mark.exists() && dst.isDirectory()) {
+            try (InputStream in = new java.io.FileInputStream(mark)) {
+                byte[] b = new byte[512];
+                int n = in.read(b);
+                if (n > 0 && new String(b, 0, n, StandardCharsets.UTF_8).contains(a[1])) return;
+            } catch (IOException ignored) { }
+        }
+        File downloads = new File(data, "downloads");
+        downloads.mkdirs();
+        if (data.getUsableSpace() < 2 * size - partialBytes(downloads))
+            throw new Failed("disk", data.getUsableSpace() / (1 << 20) + " MB free");
+        File f = download(a[0], new File(downloads, name), a[1], size,
+                          got -> progress("download", 0.8 * got / size, "running", null, false));
+        File tmp = new File(pack.getPath() + ".cartoon");
+        deleteTree(tmp);
+        tmp.mkdirs();
+        unpack(f, tmp, false, read -> progress("download", 0.8 + 0.15 * read / size, "running", null, false));
+        f.delete();
+        File src = new File(tmp, "variants/hero-redraw");
+        if (!src.isDirectory()) throw new Failed("download", name + ": no variants/hero-redraw");
+        dst.getParentFile().mkdirs();
+        File old = new File(dst.getPath() + ".replaced");
+        deleteTree(old);
+        if (dst.exists() && !dst.renameTo(old)) throw new Failed("disk", "cannot move " + dst);
+        if (!src.renameTo(dst)) throw new Failed("disk", "cannot install " + dst);
+        deleteTree(old);
+        deleteTree(tmp);
+        writeText(mark, "{\"sha256\": \"" + a[1] + "\"}");
+        log(data, "CARTOON sprites " + serial + " installed (" + size / (1 << 20) + " MB)");
     }
 
     private static long partialBytes(File downloads) {

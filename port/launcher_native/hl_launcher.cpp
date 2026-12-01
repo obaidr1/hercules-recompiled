@@ -344,6 +344,9 @@ fs::path hd_data(const Ctx& c) {
     return c.exe_dir / (c.id == "SCES-00893" ? std::string("hd-build") : "hd-build-" + c.id);
 }
 bool hd_pack_ready(const Ctx& c) { return pack_complete(pack_base(c)); }
+// The CARTOON sprites are settled once the downloader wrote cartoon-release.json
+// into the pack (installed, or {"none": true} when the release has none for this disc).
+bool cartoon_settled(const Ctx& c) { return fs::exists(pack_base(c) / "cartoon-release.json"); }
 fs::path hd_python(const Ctx& c) {
 #ifdef _WIN32
     return c.exe_dir / "overlay_toolchain" / "python" / "pythonw.exe";     // no console window
@@ -767,13 +770,7 @@ void write_mod_state(const Ctx& c, const fs::path& chosen, bool new_game) {
     feature("hercules.skip-intro", "skip-intro", c.store.b("skip_intro"));
     feature("hercules.skip-intro", "skip-memcard", c.store.b("skip_memcard"));
     feature("hercules.skip-intro", "skip-fmv", c.store.b("auto_skip_fmv"));   // the runtime leaves it to a mod
-#if defined(__ANDROID__)
-    // Phones: always the PAL 25 game steps/s (a sixth less CPU per second than
-    // NTSC speed; a phone's prime core is often thermally capped). No menu row.
-    feature("hercules.ntsc-speed", "ntsc-speed", false);
-#else
     feature("hercules.ntsc-speed", "ntsc-speed", c.store.b("ntsc_speed"));    // 30 game steps/s like the US release
-#endif
     feature("hercules.skip-intro", "direct-start", new_game);
     t += "\n[feature.values]\nlevel = " + toml_str(level == "off" || level == "0" ? "1" : level) + "\n";
     feature("hercules.skip-intro", "launcher-return", true);     // game over: back to the launcher
@@ -1096,6 +1093,7 @@ struct App {
     uint64_t hd_polled = 0;
     bool hd_android_was_running = false;   // Android: the download thread was seen running
     bool hd_gave_up = false;            // failed or impossible this session; the next start retries
+    bool hd_cartoon_only = false;       // this run fetches only the CARTOON sprites (the pack is there)
     SDL_Process* upd_proc = nullptr;    // updater check / download
     std::string upd_op, upd_latest, upd_notes, upd_state;   // state: "", ok, download, unpack, ready, failed
     bool upd_newer = false;
@@ -1668,9 +1666,7 @@ std::vector<std::pair<std::string, std::vector<Row>>> all_pages() {
     for (const auto& l : kLangs) langs.push_back({l.code, std::string("=") + l.name});
     return {
         {"general", {{"language", langs}, {"skip_intro", {{"false", "show"}, {"true", "skip"}}},
-#if !defined(__ANDROID__)
                      {"ntsc_speed", {{"false", "=50 FPS"}, {"true", "=60 FPS"}}},
-#endif
                      {"updates", kOnOff},
                      {"share_events", {{"no", "off"}, {"yes", "on"}}}}},
         {"video", {{"internal_resolution", {{"native", "native"}, {"720p", "=720P"}, {"1080p", "=1080P"},
@@ -2074,6 +2070,7 @@ void App::hd_tick() {
         hd = hd_read(ctx);
         if (hd_busy()) return;
         hd_android_was_running = false;
+        if (hd_cartoon_only) { hd_cartoon_only = false; if (hd.state != "done") hd_gave_up = true; return; }
         if (hd.state == "done" && hd_pack_ready(ctx)) {
             show_message(T("hd_done"));
         } else {
@@ -2084,7 +2081,8 @@ void App::hd_tick() {
         }
         return;
     }
-    if (!hd_gave_up && hd_wanted() && ctx.store.b("hd_started") && !hd_pack_ready(ctx)) {
+    if (!hd_gave_up && hd_wanted() && ctx.store.b("hd_started") && !(hd_pack_ready(ctx) && cartoon_settled(ctx))) {
+        hd_cartoon_only = hd_pack_ready(ctx);
         hd_start();
         hd_android_was_running = hd_busy();
     }
@@ -2103,7 +2101,8 @@ void App::hd_start() {
     const std::string a_py = py.u8string(), a_script = script.u8string(), a_disc = ctx.disc.u8string(),
                       a_pack = pack_base(ctx).u8string(), a_data = hd_data(ctx).u8string();
     const char* args[] = {a_py.c_str(), a_script.c_str(), "--disc", a_disc.c_str(), "--pack", a_pack.c_str(),
-                          "--data", a_data.c_str(), "--parent-pid", pid.c_str(), nullptr};
+                          "--data", a_data.c_str(), "--parent-pid", pid.c_str(),
+                          hd_cartoon_only ? "--cartoon-only" : nullptr, nullptr};
     SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, (void*)args);
     const std::string cwd = ctx.exe_dir.u8string();
@@ -2137,6 +2136,7 @@ void App::hd_tick() {
         SDL_DestroyProcess(hd_proc);
         hd_proc = nullptr;
         hd = hd_read(ctx);
+        if (hd_cartoon_only) { hd_cartoon_only = false; if (hd.state != "done") hd_gave_up = true; return; }
         if (hd.state == "done" && hd_pack_ready(ctx)) {
             show_message(T("hd_done"));
         } else {
@@ -2146,7 +2146,10 @@ void App::hd_tick() {
         }
         return;
     }
-    if (!hd_gave_up && hd_wanted() && ctx.store.b("hd_started") && !hd_pack_ready(ctx)) hd_start();
+    if (!hd_gave_up && hd_wanted() && ctx.store.b("hd_started") && !(hd_pack_ready(ctx) && cartoon_settled(ctx))) {
+        hd_cartoon_only = hd_pack_ready(ctx);
+        hd_start();
+    }
 }
 #endif
 

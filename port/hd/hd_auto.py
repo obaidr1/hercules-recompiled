@@ -559,6 +559,54 @@ def watch_parent(pid):
     threading.Thread(target=loop, daemon=True).start()
 
 
+CARTOON_MARK = "cartoon-release.json"    # in <pack>: what the CARTOON variant equals
+
+
+def phase_cartoon(pack, data, prog, assets=None):
+    """The CARTOON sprites (cartoon-<serial>.tar in the release: variants/hero-redraw/...)
+    into <pack>/variants/hero-redraw. Writes <pack>/cartoon-release.json either way,
+    so the launcher knows it is settled ({"none": true} when the release has none)."""
+    serial = pack.name
+    name = f"cartoon-{serial}.tar"
+    mark = pack / CARTOON_MARK
+    if assets is None:
+        assets = release_assets()
+    if not assets:
+        return False
+    if name not in assets:
+        mark.write_text(json.dumps({"none": True}))
+        return False
+    url, digest, size = assets[name]
+    try:
+        if json.loads(mark.read_text()).get("sha256") == digest and (pack / "variants" / "hero-redraw").is_dir():
+            return True
+    except (OSError, ValueError):
+        pass
+    path = download(url, data / "downloads" / name, digest, lambda f: prog.set("download", 0.8 * f))
+    tmp = pack.with_name(pack.name + ".cartoon")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    unpack(path, tmp, lambda f: prog.set("download", 0.8 + 0.15 * f))
+    src = tmp / "variants" / "hero-redraw"
+    if not src.is_dir():
+        raise Failed("download", f"{name}: no variants/hero-redraw")
+    dst = pack / "variants" / "hero-redraw"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    old = dst.with_name("hero-redraw.replaced")
+    if old.exists():
+        shutil.rmtree(old)
+    if dst.exists():
+        dst.rename(old)
+    src.rename(dst)
+    shutil.rmtree(old, ignore_errors=True)
+    shutil.rmtree(tmp, ignore_errors=True)
+    path.unlink(missing_ok=True)
+    mark.write_text(json.dumps({"sha256": digest}))
+    log(f"CARTOON sprites {serial} installed ({size / 2**20:.0f} MB)")
+    return True
+
+
 def single_instance(data):
     f = open(data / "hd.lock", "a+")
     try:
@@ -580,6 +628,7 @@ def main():
     ap.add_argument("--data", type=Path, required=True, help="work folder (several GB while it runs)")
     ap.add_argument("--parent-pid", type=int)
     ap.add_argument("--no-download", action="store_true", help="always build from the disc")
+    ap.add_argument("--cartoon-only", action="store_true", help="the pack is there: only fetch the CARTOON sprites")
     a = ap.parse_args()
     data = a.data.resolve()
     data.mkdir(parents=True, exist_ok=True)
@@ -597,11 +646,21 @@ def main():
         watch_parent(a.parent_pid)
     log(f"HD build: disc {a.disc}, pack {a.pack}")
     try:
+        if a.cartoon_only:
+            prog.phases = DOWNLOAD_PHASES
+            phase_cartoon(a.pack, data, prog)
+            prog.set("install", 1.0, state="done")
+            shutil.rmtree(data / "downloads", ignore_errors=True)
+            return 0
         if not a.disc.exists():
             raise Failed("disc", str(a.disc))
         if not a.no_download:
             prog.phases = DOWNLOAD_PHASES
             if phase_download(a, data, prog):
+                try:
+                    phase_cartoon(a.pack, data, prog)
+                except Failed as e:          # the HD pack stands on its own
+                    log(f"CARTOON sprites: {e}")
                 prog.set("install", 1.0, state="done")
                 shutil.rmtree(data / "downloads", ignore_errors=True)
                 return 0
