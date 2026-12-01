@@ -1,0 +1,109 @@
+From a51f70f31e88e398f5c9de822b22288d3deabbf4 Mon Sep 17 00:00:00 2001
+From: obaidr1 <147771377+obaidr1@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 14:28:14 +0100
+Subject: [PATCH 37/44] Texture packs: pack views (layers.txt: base pack,
+ skipped folders, added folders)
+
+A front end can offer HD parts and alternative character art without copying
+the pack: a small folder with layers.txt is read instead of replacements/.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/src/duckstation_texture_pack.cpp | 63 +++++++++++++++++++++---
+ 1 file changed, 57 insertions(+), 6 deletions(-)
+
+diff --git a/runtime/src/duckstation_texture_pack.cpp b/runtime/src/duckstation_texture_pack.cpp
+index 1a6811d..e164fed 100644
+--- a/runtime/src/duckstation_texture_pack.cpp
++++ b/runtime/src/duckstation_texture_pack.cpp
+@@ -811,13 +811,66 @@ int duck_texture_pack_create(const char* root, DuckTexturePack** out, char* erro
+         if (lower(input.filename().u8string()) == "replacements") { p->replacements = input; input = input.parent_path(); }
+         else p->replacements = input / "replacements";
+         p->root = input.u8string(); p->dumps = input / "dumps";
++        // A pack view (layers.txt in the root): another pack's replacements
++        // with folders left out and extra folders on top, so a front end can
++        // offer choices (HD parts, alternative character art) without copying
++        // the pack. Lines: "base <dir>" (a pack root), "skip <dir>" (relative
++        // to the base's replacements/), "add <dir>" (scanned too); relative
++        // paths are relative to this root, '#' starts a comment.
++        struct Scan { fs::path dir; std::vector<fs::path> skip; };
++        std::vector<Scan> scans;
++        fs::path config = input / "config.yaml";
++        {
++            std::ifstream lf(input / "layers.txt");
++            if (lf) {
++                Scan base{};
++                std::vector<fs::path> adds;
++                for (std::string line; std::getline(lf, line);) {
++                    if (const size_t h = line.find('#'); h != std::string::npos) line.resize(h);
++                    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
++                    const size_t sp = line.find(' ');
++                    if (sp == std::string::npos) continue;
++                    const std::string op = line.substr(0, sp);
++                    fs::path arg = fs::u8path(line.substr(line.find_first_not_of(' ', sp)));
++                    if (op == "base") {
++                        if (arg.is_relative()) arg = input / arg;
++                        base.dir = arg.lexically_normal() / "replacements";
++                        if (!fs::exists(config, ec)) config = arg.lexically_normal() / "config.yaml";
++                    } else if (op == "skip") {
++                        base.skip.push_back(arg.lexically_normal());
++                    } else if (op == "add") {
++                        if (arg.is_relative()) arg = input / arg;
++                        adds.push_back(arg.lexically_normal());
++                    } else {
++                        note(*p, "unknown layers.txt line");
++                    }
++                }
++                if (base.dir.empty()) { error_text(error, capacity, "layers.txt has no base"); return 0; }
++                p->replacements = base.dir;          // config.yaml aliases are relative to it
++                scans.push_back(base);
++                for (const auto& a : adds) scans.push_back({a, {}});
++            } else {
++                scans.push_back({p->replacements, {}});
++            }
++        }
+         std::vector<fs::path> paths;
+-        if (fs::is_directory(p->replacements, ec)) {
+-            size_t scanned = 0;
+-            for (fs::recursive_directory_iterator it(p->replacements, fs::directory_options::skip_permission_denied, ec), end;
++        size_t scanned = 0;
++        for (const auto& sc : scans) {
++            if (!fs::is_directory(sc.dir, ec)) {
++                if (ec && ec != std::errc::no_such_file_or_directory) {
++                    error_text(error, capacity, "cannot inspect replacement directory: " + ec.message()); return 0;
++                }
++                ec.clear();
++                continue;
++            }
++            for (fs::recursive_directory_iterator it(sc.dir, fs::directory_options::skip_permission_denied, ec), end;
+                  !ec && it != end; it.increment(ec)) {
+                 if (++scanned > kMaxEntries * 4) throw std::runtime_error("texture replacement directory scan limit exceeded");
+                 if (it.depth() >= 16) { if (it->is_directory(ec)) it.disable_recursion_pending(); note(*p, "replacement nesting exceeds 16 levels"); }
++                if (!sc.skip.empty() && it->is_directory(ec)) {
++                    const fs::path rel = it->path().lexically_relative(sc.dir);
++                    if (std::find(sc.skip.begin(), sc.skip.end(), rel) != sc.skip.end()) { it.disable_recursion_pending(); continue; }
++                }
+                 if (it->is_regular_file(ec)) {
+                     const std::string name = it->path().filename().u8string();
+                     if (name.rfind("texupload-", 0) != 0 && name.rfind("texpage-", 0) != 0 && name.rfind("vram-write-", 0) != 0) continue;
+@@ -827,8 +880,6 @@ int duck_texture_pack_create(const char* root, DuckTexturePack** out, char* erro
+                 }
+             }
+             if (ec) { error_text(error, capacity, "cannot scan replacement directory: " + ec.message()); return 0; }
+-        } else if (ec && ec != std::errc::no_such_file_or_directory) {
+-            error_text(error, capacity, "cannot inspect replacement directory: " + ec.message()); return 0;
+         }
+         std::sort(paths.begin(), paths.end());
+         for (const auto& path : paths) {
+@@ -836,7 +887,7 @@ int duck_texture_pack_create(const char* root, DuckTexturePack** out, char* erro
+             if (duck_texture_parse_name(path.filename().u8string().c_str(), &k)) add_entry(*p, k, path);
+             else note(*p, "invalid or unsupported replacement filename");
+         }
+-        load_config(*p, input / "config.yaml");
++        load_config(*p, config);
+         *out = p.release(); return 1;
+     } catch (const std::exception& e) { error_text(error, capacity, e.what()); return 0; }
+       catch (...) { error_text(error, capacity, "texture pack allocation failed"); return 0; }
+-- 
+2.56.1
+

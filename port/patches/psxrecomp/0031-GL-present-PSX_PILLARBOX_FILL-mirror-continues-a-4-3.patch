@@ -1,0 +1,97 @@
+From 4e11922d1c23c403620dd0de70fc36c328b48e93 Mon Sep 17 00:00:00 2001
+From: obaidr1 <147771377+obaidr1@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 11:35:03 +0100
+Subject: [PATCH 31/44] GL present: PSX_PILLARBOX_FILL=mirror continues a 4:3
+ picture sideways instead of black bars
+
+The picture's outer strips (48 of 320 columns), mirrored back and forth, fill
+the pillarbox -- for title/story screens and movies on wide phone screens.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/src/gpu_gl_renderer.c | 41 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
+index d21dbf8..a31f144 100644
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -10037,6 +10037,10 @@ static void gl_swap_now(int generated) {
+  * texture's extent at src_scale, which is fractional only for a surface
+  * allocated above the scale it renders at (dynamic resolution,
+  * present_alloc_extent). */
++/* present_side_mirror: the next present_target_quad samples its source
++ * mirrored left-right. */
++static int s_ptq_hflip = 0;
++
+ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
+                                 int x, int y, int w, int h, int linear,
+                                 int lx, int ly, int lw, int lh, int v_flip,
+@@ -10105,6 +10109,11 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
+         v0 = v1;
+         v1 = t;
+     }
++    if (s_ptq_hflip) {
++        float t = u0;
++        u0 = u1;
++        u1 = t;
++    }
+     p_glUniform4f(s_present_uUvRect, u0, v0, u1, v1);
+     p_glBindVertexArray(s_present_vao);
+     glDrawArrays(GL_TRIANGLES, 0, 3);
+@@ -10112,6 +10121,35 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
+     p_glUseProgram(0);
+ }
+ 
++/* PSX_PILLARBOX_FILL=mirror (the Hercules launcher sets it on Android): a 4:3
++ * picture on a wide screen (title and story screens, movies) gets no black
++ * bars; its outer strips (48 of 320 columns) continue it sideways, mirrored
++ * back and forth -- the launcher's backgrounds do the same. */
++static int pillarbox_mirror_on(void) {
++    static int on = -1;
++    if (on < 0) { const char *e = getenv("PSX_PILLARBOX_FILL"); on = e && strcmp(e, "mirror") == 0; }
++    return on;
++}
++
++static void present_side_mirror(GLuint tex, float tex_w, float tex_h, int x, int y, int w, int h,
++                                int linear, int lx, int ly, int lw, int lh, int src_scale) {
++    if (!pillarbox_mirror_on() || lx <= 0 || w < 32 || lw <= 0) return;
++    const int strip = w * 48 / 320, strip_px = (int)((float)lw * strip / w + 0.5f), right = 2 * lx + lw;
++    if (strip_px <= 0) return;
++    int k = 0;
++    for (int px = lx - strip_px; px > -strip_px; px -= strip_px, ++k) {
++        s_ptq_hflip = !(k & 1);
++        present_target_quad(tex, tex_w, tex_h, x, y, strip, h, linear, px, ly, strip_px, lh, 1, 1, src_scale);
++    }
++    k = 0;
++    for (int px = lx + lw; px < right; px += strip_px, ++k) {
++        s_ptq_hflip = !(k & 1);
++        present_target_quad(tex, tex_w, tex_h, x + w - strip, y, strip, h, linear, px, ly, strip_px, lh, 1, 1,
++                            src_scale);
++    }
++    s_ptq_hflip = 0;
++}
++
+ /* Bezel art: a still image behind the frame, filling whatever the letterbox or
+  * pillarbox leaves over. It never samples the frame, so unlike an edge-stretch
+  * backdrop it is independent of what the game is currently drawing. */
+@@ -10327,6 +10365,7 @@ static void present_vram_impl(int disp_x, int disp_y, int w, int h, int linear,
+             tw = present_alloc_extent(src_tw, s_hr_scale);
+             th = present_alloc_extent(VRAM_H, s_hr_scale);
+         }
++        present_side_mirror(src_tex, tw, th, src_x, disp_y, w, h, linear, lx, ly, lw, lh, src_scale);
+         present_target_quad(src_tex, tw, th,
+                             src_x, disp_y, w, h, linear, lx, ly, lw, lh, 1, 1, src_scale);
+     }
+@@ -12364,6 +12403,8 @@ static void fg_compose(const FgList *b, GLuint wide_fbo, GLuint wide_tex, int li
+                             b->disp[3], linear, lx, ly, lw, lh, 1, 1, s_out_scale);
+     } else {
+         present_bezel(ww, wh, lx, ly, lw, lh);
++        present_side_mirror(s_hr_tex, (float)VRAM_W, (float)VRAM_H, b->disp[0], b->disp[1],
++                            b->disp[2], b->disp[3], linear, lx, ly, lw, lh, s_out_scale);
+         present_target_quad(s_hr_tex, (float)VRAM_W, (float)VRAM_H, b->disp[0], b->disp[1],
+                             b->disp[2], b->disp[3], linear, lx, ly, lw, lh, 1, 1, s_out_scale);
+     }
+-- 
+2.56.1
+

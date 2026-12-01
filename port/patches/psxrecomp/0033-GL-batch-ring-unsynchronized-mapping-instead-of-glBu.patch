@@ -1,0 +1,151 @@
+From e734bc8c2b943c0d4078dbbcae1a7866b2aa6465 Mon Sep 17 00:00:00 2001
+From: obaidr1 <147771377+obaidr1@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 12:22:46 +0100
+Subject: [PATCH 33/44] GL batch ring: unsynchronized mapping instead of
+ glBufferSubData; guard replays and rebinds
+
+glBufferSubData made PowerVR wait for the GPU on every batch (level 11 fell
+to 13-25 VBlanks/s); glMapBufferRange(UNSYNCHRONIZED) appends without a wait
+(each range is written once per storage). The batch's first vertex is set
+right before each of its draws, replays draw from 0, and the shared textured
+VAO/VBO is bound again afterwards as other draws expect.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/src/gpu_gl_renderer.c | 59 ++++++++++++++++++++++++++++-------
+ 1 file changed, 47 insertions(+), 12 deletions(-)
+
+diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
+index ddd2ac4..6c96936 100644
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -303,6 +303,8 @@ static PFN_glBindBuffer        p_glBindBuffer;
+ static PFN_glBufferData        p_glBufferData;
+ typedef void (APIENTRY *PFN_glBufferSubData)(GLenum, GLintptr, GLsizeiptr, const void *);
+ static PFN_glBufferSubData     p_glBufferSubData;
++typedef void *(APIENTRY *PFN_glMapBufferRange)(GLenum, GLintptr, GLsizeiptr, GLbitfield);
++static PFN_glMapBufferRange    p_glMapBufferRange;
+ static PFN_glVertexAttribPointer p_glVertexAttribPointer;
+ static PFN_glEnableVertexAttribArray p_glEnableVertexAttribArray;
+ static PFN_glBindFragDataLocationIndexed p_glBindFragDataLocationIndexed;
+@@ -511,6 +513,7 @@ static int load_modern_gl(void) {
+ #if !defined(PSXGL_ES)   /* EGL may hand out a pointer for a name it lacks */
+     p_glMapBuffer           = (void *)SDL_GL_GetProcAddress("glMapBuffer");
+     p_glUnmapBuffer         = (void *)SDL_GL_GetProcAddress("glUnmapBuffer");
++    p_glMapBufferRange      = (void *)SDL_GL_GetProcAddress("glMapBufferRange");
+ #endif
+     /* Optional: the present thread needs sync objects (GL 3.2). */
+     p_glFenceSync           = (void *)SDL_GL_GetProcAddress("glFenceSync");
+@@ -887,10 +890,13 @@ static int           s_scratch_w = 0, s_scratch_h = 0;
+ /* Programs. */
+ static GLuint s_geo_prog = 0, s_geo_vao = 0, s_geo_vbo = 0;
+ static GLuint s_tex_prog = 0, s_tex_vao = 0, s_tex_vbo = 0;
+-/* The textured batch's own stream buffer: a ring written with
+- * glBufferSubData and orphaned only when full. glBufferData per batch made
+- * the PowerVR driver allocate device memory for every flush (~9 % of a frame
+- * in Hercules' level 11, whose transparent layers break batches constantly). */
++/* The textured batch's own stream buffer: a ring the batches are appended to
++ * through glMapBufferRange(UNSYNCHRONIZED) -- each range is written once per
++ * storage, so nothing in flight is ever overwritten -- and orphaned
++ * (glBufferData NULL) only when full. glBufferData per batch made the PowerVR
++ * driver allocate device memory for every flush (~9 % of a frame in
++ * Hercules' level 11, whose transparent layers break batches constantly);
++ * glBufferSubData made it wait for the GPU instead (far worse). */
+ static GLuint s_tb_vao = 0, s_tb_vbo = 0;
+ static size_t s_tb_ring_off = 0, s_tb_ring_cap = 0;
+ #define TB_RING_BYTES (8u << 20)
+@@ -4163,7 +4169,9 @@ static void hiw_replay_wide(void) {
+             p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)((size_t)c->vcount * TEXV * sizeof(float)),
+                            s_hq_v + c->vfirst, PSXGL_STREAM_DRAW);
+             depth_apply_ex(c->depth, 1);
+-            tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0);
++            { const int keep = s_draw_first; s_draw_first = 0;   /* its own upload at offset 0 */
++              tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0);
++              s_draw_first = keep; }
+             depth_restore_ex(c->depth, 1, c->vcount);
+         } else {
+             if (cur != HQ_GEO) {
+@@ -4247,7 +4255,9 @@ static void hiw_flush_queue(void) {
+                 p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)((size_t)c->vcount * TEXV * sizeof(float)),
+                                s_hq_v + c->vfirst, PSXGL_STREAM_DRAW);
+                 depth_apply_ex(c->depth, 1);
+-                tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0);
++                { const int keep = s_draw_first; s_draw_first = 0;   /* its own upload at offset 0 */
++                  tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0);
++                  s_draw_first = keep; }
+                 depth_restore_ex(c->depth, 1, c->vcount);
+             } else {
+                 if (cur != HQ_GEO) {
+@@ -4303,24 +4313,42 @@ static void flush_tex_batch_impl(void) {
+     bind_textured_resources(s_tb_bank_tex ? s_tb_bank_tex : s_raw_tex,
+         s_tb_bank_tex && !s_tb_bank_live_clut ? s_tb_bank_tex : s_raw_tex, s_tb_hd_tex);
+     p_glUniform1i(s_uMaskset, s_tb_mask);
++    int ring_first = 0;
+     p_glBindVertexArray(s_tb_vao);
+     p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_tb_vbo);
+     {   /* append to the ring; orphan it (fresh storage) only when full */
+         const size_t stride = TEXV * sizeof(float), bytes = (size_t)nverts * stride;
+         size_t off = (s_tb_ring_off + stride - 1) / stride * stride;
+-        if (!p_glBufferSubData || off + bytes > s_tb_ring_cap) {
+-            s_tb_ring_cap = bytes > TB_RING_BYTES ? bytes : TB_RING_BYTES;
+-            p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)s_tb_ring_cap, NULL, PSXGL_STREAM_DRAW);
++        if (!p_glMapBufferRange || !p_glUnmapBuffer) {
++            p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)bytes, s_tb, PSXGL_STREAM_DRAW);   /* old path */
+             off = 0;
++        } else {
++            if (off + bytes > s_tb_ring_cap) {
++                s_tb_ring_cap = bytes > TB_RING_BYTES ? bytes : TB_RING_BYTES;
++                p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)s_tb_ring_cap, NULL, PSXGL_STREAM_DRAW);
++                off = 0;
++            }
++            /* GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT */
++            void *dst = p_glMapBufferRange(PSXGL_ARRAY_BUFFER, (GLintptr)off, (GLsizeiptr)bytes,
++                                           0x0002 | 0x0004 | 0x0020);
++            if (dst) {
++                memcpy(dst, s_tb, bytes);
++                p_glUnmapBuffer(PSXGL_ARRAY_BUFFER);
++            } else {                                /* mapping refused: one plain upload */
++                p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)bytes, s_tb, PSXGL_STREAM_DRAW);
++                s_tb_ring_cap = 0;
++                off = 0;
++            }
+         }
+-        if (p_glBufferSubData) p_glBufferSubData(PSXGL_ARRAY_BUFFER, (GLintptr)off, (GLsizeiptr)bytes, s_tb);
+-        else p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)bytes, s_tb, PSXGL_STREAM_DRAW);
+         s_tb_ring_off = off + bytes;
+-        s_draw_first = (int)(off / stride);
++        ring_first = (int)(off / stride);
+     }
+ 
+     depth_apply_ex(dmode, 1);
++    p_glBindVertexArray(s_tb_vao);          /* anything above may have bound another */
++    s_draw_first = ring_first;
+     tex_batch_draw_passes(nverts, semi);
++    s_draw_first = 0;
+     depth_restore_ex(dmode, 1, nverts);
+ 
+     /* Native-wide mirror — skipped for a batch fully inside the 4:3 frame (its
+@@ -4349,13 +4377,20 @@ static void flush_tex_batch_impl(void) {
+         wide_target_begin(dx, s_tex_uXoff, s_tex_uXhalf);
+         wide_set_bd_scale(s_tex_uXscale, s_tex_uXcenter);
+         depth_apply_ex(dmode, 1);
++        p_glBindVertexArray(s_tb_vao);      /* the queue/replay above may have bound another */
++        s_draw_first = ring_first;
+         if (s_ws_ablate != 2) tex_batch_draw_passes(nverts, semi);
++        s_draw_first = 0;
+         depth_restore_ex(dmode, 1, nverts);
+         wide_clear_bd_scale(s_tex_uXscale, s_tex_uXcenter);
+         wide_target_end(s_tex_uXoff, s_tex_uXhalf);
+         gl_perf_mirror_end();
+     }
+     s_draw_first = 0;
++    /* Leave the shared textured VAO/VBO bound, as before the ring: later
++     * single draws re-fill s_tex_vbo and draw through whatever is bound. */
++    p_glBindVertexArray(s_tex_vao);
++    p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_tex_vbo);
+     hr_end();
+     if (--s_cw_flush_depth == 0) s_cw_flush_ms += cw_ms() - cw_t0;
+ }
+-- 
+2.56.1
+

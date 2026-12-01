@@ -1,0 +1,227 @@
+From f13e10de350081f65094fae1c7f07f3677c50a67 Mon Sep 17 00:00:00 2001
+From: obaidr1 <147771377+obaidr1@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 11:31:48 +0100
+Subject: [PATCH 43/44] HD textures: live pack switches open the new pack on a
+ worker thread (no game stall)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/include/gpu_hd_textures.h |  4 ++
+ runtime/src/debug_server.c        |  6 +-
+ runtime/src/gpu_hd_textures.cpp   | 97 +++++++++++++++++++++++++++----
+ runtime/src/main.cpp              |  8 +--
+ runtime/src/mod_runtime.cpp       |  6 +-
+ 5 files changed, 100 insertions(+), 21 deletions(-)
+
+diff --git a/runtime/include/gpu_hd_textures.h b/runtime/include/gpu_hd_textures.h
+index f359b01..de3b62a 100644
+--- a/runtime/include/gpu_hd_textures.h
++++ b/runtime/include/gpu_hd_textures.h
+@@ -12,6 +12,10 @@ extern "C" {
+  * a successful replacement session selects native CPU VRAM authority on GL.
+  * Reconfiguration retains the previous session if opening the new root fails.
+  * Empty root with both options off clears the current session. */
++/* Live switch: opens the pack on a worker thread; gpu_hd_textures_poll_async
++ * (once per frame) swaps it in. Synchronous while no pack is active. */
++int  gpu_hd_textures_configure_async(const char* root, int replacements_enabled, int dump_enabled);
++void gpu_hd_textures_poll_async(void);
+ int gpu_hd_textures_configure(const char* root, int replacements_enabled,
+                              int dump_enabled, char* error, size_t capacity);
+ void gpu_hd_textures_shutdown(void);
+diff --git a/runtime/src/debug_server.c b/runtime/src/debug_server.c
+index 7fb843d..2e47e80 100644
+--- a/runtime/src/debug_server.c
++++ b/runtime/src/debug_server.c
+@@ -10289,7 +10289,11 @@ static void handle_hd_textures(int id, const char *json)
+             send_err(id, "no texture pack is configured; enable the mod and click Play"); return;
+         }
+         char error[512] = "";
+-        if (replacements != -1) {
++        char switch_root[4096];
++        if (json_get_str(json, "switch_root", switch_root, sizeof(switch_root))) {
++            /* the live-switch path (in-game menu): opened in the background */
++            if (!gpu_hd_textures_configure_async(switch_root, 1, 0)) { send_err(id, "switch failed"); return; }
++        } else if (replacements != -1) {
+             if (!gpu_hd_textures_configure(info.root, replacements,
+                     dump == -1 ? info.dump : dump, error, sizeof(error))) {
+                 send_err(id, error); return;
+diff --git a/runtime/src/gpu_hd_textures.cpp b/runtime/src/gpu_hd_textures.cpp
+index 4dcc4b3..72034f4 100644
+--- a/runtime/src/gpu_hd_textures.cpp
++++ b/runtime/src/gpu_hd_textures.cpp
+@@ -16,6 +16,8 @@
+ #include <deque>
+ #include <filesystem>
+ #include <memory>
++#include <mutex>
++#include <thread>
+ #include <new>
+ #include <string>
+ #include <vector>
+@@ -268,19 +270,17 @@ void dump_query(const HdTextureDrawQuery& query, int semi) {
+ }
+ }
+ 
+-extern "C" int gpu_hd_textures_configure(const char* root, int replacements,
+-                                          int dump, char* error, size_t capacity) {
+-    if (error && capacity) error[0] = 0;
+-    if ((!root || !root[0]) && !replacements && !dump) {
+-        gpu_hd_textures_shutdown(); return 1;
+-    }
+-    if (!root || !root[0]) { fail(error, capacity, "Select an external texture-pack directory."); return 0; }
+-    try {
+-        auto next = std::make_unique<Session>();
++namespace {
++/* Opening a pack (reading every replacement name of every layer) is the slow
++ * part: build_session does only that and touches no live state, so it can run
++ * off the emulation thread; commit_session swaps it in. */
++bool build_session(const char* root, int replacements, int dump, std::unique_ptr<Session>& next,
++                   char* error, size_t capacity) {
++        next = std::make_unique<Session>();
+         next->root = root; next->replacements = replacements != 0; next->dump = dump != 0;
+         const bool beetle = is_beetle_root(std::filesystem::u8path(root));
+         if (beetle) {
+-            if (!hd_texture_pack_create(root, &next->beetle, error, capacity)) return 0;
++            if (!hd_texture_pack_create(root, &next->beetle, error, capacity)) return false;
+         } else {
+             char ignored[256]{};
+             hd_texture_pack_create(root, &next->beetle, ignored, sizeof(ignored));
+@@ -291,7 +291,11 @@ extern "C" int gpu_hd_textures_configure(const char* root, int replacements,
+             std::filesystem::create_directories(directory / "replacements");
+             std::filesystem::create_directories(directory / "dumps");
+         }
+-        if (!duck_texture_pack_create(root, &next->duck, error, capacity)) return 0;
++        if (!duck_texture_pack_create(root, &next->duck, error, capacity)) return false;
++        return true;
++}
++int commit_session(std::unique_ptr<Session> next, char* error, size_t capacity) {
++    try {
+         /* Quiesce renderer users (GL render thread: dump_draw appends to the
+          * old session's sources) before flushing its dumps or reading its
+          * residency; the cache is rebuilt from the new session. */
+@@ -345,7 +349,78 @@ extern "C" int gpu_hd_textures_configure(const char* root, int replacements,
+         fail(error, capacity, exception.what()); return 0;
+     }
+ }
++}  // namespace
++
++extern "C" int gpu_hd_textures_configure(const char* root, int replacements,
++                                          int dump, char* error, size_t capacity) {
++    if (error && capacity) error[0] = 0;
++    if ((!root || !root[0]) && !replacements && !dump) {
++        gpu_hd_textures_shutdown(); return 1;
++    }
++    if (!root || !root[0]) { fail(error, capacity, "Select an external texture-pack directory."); return 0; }
++    try {
++        std::unique_ptr<Session> next;
++        if (!build_session(root, replacements, dump, next, error, capacity)) return 0;
++        return commit_session(std::move(next), error, capacity);
++    } catch (const std::exception& exception) {
++        fail(error, capacity, exception.what()); return 0;
++    }
++}
++
++/* Live switch (e.g. the in-game menu's sprite style): the new pack is opened
++ * on a worker thread while the game keeps running on the old one, and
++ * gpu_hd_textures_poll_async (once per guest frame, emulation thread) swaps
++ * it in. A newer request supersedes an unfinished one. Without an active
++ * session (first load) it stays synchronous. */
++namespace {
++std::mutex s_async_mx;
++std::unique_ptr<Session> s_async_ready;
++std::string s_async_error;
++uint64_t s_async_want = 0;
++bool s_async_has = false, s_async_failed = false;
++}
++extern "C" int gpu_hd_textures_configure_async(const char* root, int replacements, int dump) {
++    if (!session || !root || !root[0]) {
++        char error[512] = "";
++        const int ok = gpu_hd_textures_configure(root, replacements, dump, error, sizeof(error));
++        if (!ok) std::fprintf(stderr, "psxrecomp: HD textures: %s\n", error);
++        return ok;
++    }
++    uint64_t id;
++    { std::lock_guard<std::mutex> lock(s_async_mx); id = ++s_async_want; }
++    std::thread([id, r = std::string(root), replacements, dump] {
++        std::unique_ptr<Session> next;
++        char error[512] = "";
++        bool ok = false;
++        try { ok = build_session(r.c_str(), replacements, dump, next, error, sizeof(error)); }
++        catch (const std::exception& e) { std::snprintf(error, sizeof(error), "%s", e.what()); }
++        std::lock_guard<std::mutex> lock(s_async_mx);
++        if (id != s_async_want) return;                 /* superseded: dropped here */
++        s_async_has = true; s_async_failed = !ok;
++        s_async_ready = ok ? std::move(next) : nullptr;
++        s_async_error = error;
++    }).detach();
++    return 1;
++}
++extern "C" void gpu_hd_textures_poll_async(void) {
++    std::unique_ptr<Session> next;
++    std::string err;
++    bool failed;
++    {
++        std::lock_guard<std::mutex> lock(s_async_mx);
++        if (!s_async_has) return;
++        s_async_has = false; failed = s_async_failed;
++        next = std::move(s_async_ready); err = s_async_error;
++    }
++    char error[512] = "";
++    if (failed || !next || !commit_session(std::move(next), error, sizeof(error)))
++        std::fprintf(stderr, "psxrecomp: HD textures (live switch): %s\n", failed ? err.c_str() : error);
++}
+ extern "C" void gpu_hd_textures_shutdown(void) {
++    {   /* a pack still opening in the background must not come back */
++        std::lock_guard<std::mutex> lock(s_async_mx);
++        ++s_async_want; s_async_has = false; s_async_ready.reset();
++    }
+     gl_renderer_set_hd_texture_mode(0);
+     gl_renderer_clear_hd_texture_cache();
+     session.reset(); ++generation;
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index cce46ba..f5edde4 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -8349,11 +8349,8 @@ extern "C" int psx_host_get_volume(void) { return host_volume_get(); }
+ extern "C" int psx_host_set_hd_pack(const char* root) {
+     char error[512] = "";
+     if (!root || !root[0]) { gpu_hd_textures_shutdown(); return 1; }
+-    if (!gpu_hd_textures_configure(root, 1, 0, error, sizeof error)) {
+-        std::fprintf(stderr, "psxrecomp: HD textures: %s\n", error);
+-        return 0;
+-    }
+-    return 1;
++    (void)error;
++    return gpu_hd_textures_configure_async(root, 1, 0);   /* opened in the background, game keeps running */
+ }
+ extern "C" void gte_geometry_correction_set(int enabled);
+ extern "C" void gpu_texture_correction_set(int enabled);
+@@ -8702,6 +8699,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+ #endif
+ 
+     psx_dbgov_frame_end();
++    gpu_hd_textures_poll_async();   /* a live pack switch opened in the background */
+ #if defined(__ANDROID__)
+     android_perf_hint_frame(g_guest_frame_period_ms);
+ #endif
+diff --git a/runtime/src/mod_runtime.cpp b/runtime/src/mod_runtime.cpp
+index 86913b0..8395a6a 100644
+--- a/runtime/src/mod_runtime.cpp
++++ b/runtime/src/mod_runtime.cpp
+@@ -2880,11 +2880,9 @@ extern "C" int psx_mod_set_hd_texture_pack(const char* resource_id,
+         std::fprintf(stderr, "psxrecomp: HD textures require a selected pack folder\n");
+         return 0;
+     }
+-    if (!gpu_hd_textures_configure(root, replacements_enabled, dump_enabled,
+-                                  error, sizeof(error))) {
+-        std::fprintf(stderr, "psxrecomp: HD textures: %s\n", error);
++    (void)error;
++    if (!gpu_hd_textures_configure_async(root, replacements_enabled, dump_enabled))
+         return 0;
+-    }
+     std::fprintf(stdout, "psxrecomp: HD textures: %s (replacements %s, dumping %s)\n",
+                  root, replacements_enabled ? "on" : "off", dump_enabled ? "on" : "off");
+     return 1;
+-- 
+2.56.1
+

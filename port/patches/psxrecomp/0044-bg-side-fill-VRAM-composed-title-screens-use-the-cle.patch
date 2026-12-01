@@ -1,0 +1,226 @@
+From d0fdded0c8222841a8a21e0e3caf3d69babd8f70 Mon Sep 17 00:00:00 2001
+From: obaidr1 <147771377+obaidr1@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 12:09:47 +0100
+Subject: [PATCH 44/44] bg side fill: VRAM-composed title screens use the clean
+ background picture at VRAM (640,256)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/src/gpu.c             | 38 ++++++++++++++++++++++++
+ runtime/src/gpu_gl_renderer.c | 55 +++++++++++++++++++++++++++++++----
+ runtime/src/main.cpp          |  2 ++
+ 3 files changed, 90 insertions(+), 5 deletions(-)
+
+diff --git a/runtime/src/gpu.c b/runtime/src/gpu.c
+index 971dd8d..fc7f55b 100644
+--- a/runtime/src/gpu.c
++++ b/runtime/src/gpu.c
+@@ -7131,6 +7131,44 @@ static void bgfill_note(uint8_t op) {
+     other = 1;
+ }
+ 
++/* bg fill, second source: title screens composed in VRAM by copies draw no
++ * background rectangles (Hercules level 8's card). The TI loader keeps the
++ * clean 320x256 background at VRAM (640,256); when the displayed picture's
++ * outer columns equal it there, that picture is the background. Once per
++ * vblank (main loop), CPU VRAM only, cheap unless it changed. */
++extern int  gl_renderer_bg_rect_fresh(void);
++extern void gl_renderer_bg_from_rgba(const uint32_t *rgba, int w, int h, uint32_t key);
++void gpu_bgfill_vblank(void) {
++    static int bg = -1;
++    if (bg < 0) bg = gr_backend() == GR_BACKEND_OPENGL && gl_renderer_pillarbox_bg_mode();
++    if (!bg || gl_renderer_bg_rect_fresh()) return;
++    GpuDisplayInfo di;
++    gpu_get_display_info(&di);
++    if (di.disabled || di.depth24 || di.width != 320 || di.height < 200) return;
++    const int BX = 640, BY = 256, H = di.height < 256 ? (int)di.height : 256;
++    int same = 0, total = 0, varied = 0;
++    uint16_t first = vram[BY * 1024 + BX + 2] & 0x7FFF;
++    for (int y = 0; y < H; y += 4)
++        for (int side = 0; side < 2; side++)
++            for (int c = 2; c < 18; c += 3) {
++                const int x = side ? 319 - c : c;
++                const uint16_t a = vram[((di.display_y + y) & 511) * 1024 + ((di.display_x + x) & 1023)] & 0x7FFF;
++                const uint16_t b = vram[(BY + y) * 1024 + BX + x] & 0x7FFF;
++                total++; same += a == b; varied += b != first;
++            }
++    if (same * 100 < total * 95 || varied * 4 < total) return;    /* not this picture, or a blank area */
++    static uint32_t rgba[320 * 256];
++    uint32_t key = 2166136261u;
++    for (int y = 0; y < H; y++)
++        for (int x = 0; x < 320; x++) {
++            const uint16_t p = vram[(BY + y) * 1024 + BX + x];
++            key = (key ^ p) * 16777619u;
++            const uint32_t r = (p & 31) << 3, g = ((p >> 5) & 31) << 3, b = ((p >> 10) & 31) << 3;
++            rgba[y * 320 + x] = 0xFF000000u | (b << 16) | (g << 8) | r;
++        }
++    gl_renderer_bg_from_rgba(rgba, 320, H, key);
++}
++
+ static void gp0_execute_command(void) {
+     uint8_t opcode = (gp0_cmd_buf[0] >> 24) & 0xFF;
+     gp0_opcode_count[opcode]++;
+diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
+index c81e5f3..7300684 100644
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -9429,6 +9429,7 @@ static void pass_apply_promotion(void) {
+ /* Draw one host OSD ARGB image into the default framebuffer at (vx,vy)
+  * in top-left window coordinates (y down). Bitmap is ow×oh; viewport is
+  * dw×dh (may upscale for HiDPI / large windows). */
++static int s_osd_blend = 0;
+ static void gl_draw_osd_image(const uint32_t *px, int ow, int oh,
+                               int dw, int dh, int vx, int vy, int ww, int wh) {
+     if (!px || ow <= 0 || oh <= 0 || dw <= 0 || dh <= 0 ||
+@@ -9458,10 +9459,15 @@ static void gl_draw_osd_image(const uint32_t *px, int ow, int oh,
+     glDisable(GL_STENCIL_TEST);
+     glDisable(GL_DEPTH_TEST);
+     /* host_osd bakes opaque panels (A=0xFF). Do not blend — PSX mode-2
+-     * REVERSE_SUBTRACT left armed across FMV present made toasts solid black. */
++     * REVERSE_SUBTRACT left armed across FMV present made toasts solid black.
++     * s_osd_blend: a straight-alpha image over the frame (the menu's hint). */
+     glDisable(GL_BLEND);
+     if (p_glBlendEquationSeparate)
+         p_glBlendEquationSeparate(PSXGL_FUNC_ADD, PSXGL_FUNC_ADD);
++    if (s_osd_blend) {
++        glEnable(GL_BLEND);
++        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++    }
+     /* GL viewport origin is bottom-left. */
+     glViewport(vx, wh - vy - dh, dw, dh);
+     p_glUseProgram(s_present_prog);
+@@ -9576,7 +9582,9 @@ static struct {
+     const uint32_t *px[5];
+     int w[5], h[5];
+     float slide;
++    int hint3;                 /* slot 3 holds the menu's hint (blended), not the menu */
+ } s_rth_ov;
++static int s_ov3_hint = 0;     /* live: what the last ov_image(3) returned */
+ static int ov_image(int i, const uint32_t **px, int *w, int *h) {
+     if (rth_replaying() && s_rth_ov.valid) {
+         *px = s_rth_ov.px[i]; *w = s_rth_ov.w[i]; *h = s_rth_ov.h[i];
+@@ -9586,9 +9594,10 @@ static int ov_image(int i, const uint32_t **px, int *w, int *h) {
+     case 0: return host_osd_image(px, w, h);
+     case 1: return host_osd_volume_image(px, w, h);
+     case 2: return psx_rewind_overlay_image(px, w, h);
+-    case 3: return psx_game_menu_overlay_image(px, w, h) ||
+-                   psx_savestate_menu_overlay_image(px, w, h) ||
+-                   psx_game_menu_hint_image(px, w, h);
++    case 3:
++        s_ov3_hint = 0;
++        if (psx_game_menu_overlay_image(px, w, h) || psx_savestate_menu_overlay_image(px, w, h)) return 1;
++        return s_ov3_hint = psx_game_menu_hint_image(px, w, h);
+     default: return psx_dbgov_overlay_image(px, w, h);
+     }
+ }
+@@ -9940,8 +9949,12 @@ static void gl_swap_with_osd(void) {
+                 gl_draw_osd_image(px, ow, oh, dw, dh, 0, vy, ww, wh);
+             }
+             gl_draw_touch_pad(ww, wh);   /* under the in-game menu (hidden while it is open) */
+-            if (ov_image(3, &px, &ow, &oh) && px)
++            if (ov_image(3, &px, &ow, &oh) && px) {
++                s_osd_blend = (rth_replaying() && s_rth_ov.valid) ? s_rth_ov.hint3 : s_ov3_hint;
+                 gl_draw_osd_image(px, ow, oh, ww, wh, 0, 0, ww, wh);
++                if (s_osd_blend) glDisable(GL_BLEND);
++                s_osd_blend = 0;
++            }
+             if (ov_image(4, &px, &ow, &oh) && px) {
+                 /* Debug overlay: panel top-left, frame around the inspected object. */
+                 int hx, hy, hw, hh;
+@@ -10312,6 +10325,8 @@ static void present_side_flat(GLuint tex, float tex_w, float tex_h, int x, int y
+ /* bg fill: the snapshot of the draw buffer right after the background. */
+ static GLuint s_bgs_tex = 0, s_bgs_fbo = 0;
+ static int    s_bgs_tw = 0, s_bgs_th = 0, s_bgs_age = 1000;
++static int    s_bgs_src = 0;            /* 1 drawn rectangles (hr FBO), 2 VRAM picture (CPU upload) */
++static uint32_t s_bgs_key = 0;
+ 
+ int gl_renderer_pillarbox_bg_mode(void) { return pillarbox_fill_mode() == 4; }
+ 
+@@ -10349,6 +10364,32 @@ void gl_renderer_bg_snapshot(int x, int y, int w, int h) {
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+     p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
+     s_bgs_age = 0;
++    s_bgs_src = 1;
++}
++
++/* A screen composed in VRAM by copies (no background rectangles to catch):
++ * gpu.c found its clean background picture in VRAM and hands it over as RGBA;
++ * uploaded only when it changed (key), otherwise just kept fresh. */
++int gl_renderer_bg_rect_fresh(void) { return s_bgs_src == 1 && s_bgs_age <= 3; }
++void gl_renderer_bg_from_rgba(const uint32_t *rgba, int w, int h, uint32_t key) {
++    if (s_bgs_src == 2 && key == s_bgs_key && s_bgs_tex && s_bgs_tw == w && s_bgs_th == h) { s_bgs_age = 0; return; }
++    GL_RT_SYNC("bg_from_rgba");
++    if (!s_ctx || !s_raster_ok || !rgba || w <= 0 || h <= 0) return;
++    p_glActiveTexture(PSXGL_TEXTURE0);
++    if (!s_bgs_tex) glGenTextures(1, &s_bgs_tex);
++    glBindTexture(GL_TEXTURE_2D, s_bgs_tex);
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    if (s_bgs_fbo) {   /* the FBO's attachment changed size: re-attach on the next rect snapshot */
++        p_glBindFramebuffer(PSXGL_FRAMEBUFFER, s_bgs_fbo);
++        p_glFramebufferTexture2D(PSXGL_FRAMEBUFFER, PSXGL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_bgs_tex, 0);
++        p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
++    }
++    s_bgs_tw = w; s_bgs_th = h; s_bgs_key = key; s_bgs_src = 2; s_bgs_age = 0;
+ }
+ 
+ /* Left: the background mirrored, its seam at the picture's left edge; right
+@@ -11497,6 +11538,7 @@ typedef struct RthOvHdr {
+     int32_t needs_present, has, w[5], h[5];
+     float   slide;
+     int32_t args[8], nargs;
++    int32_t hint3;
+ } RthOvHdr;
+ 
+ static int rth_record_present(uint16_t op, int n, const int32_t *v) {
+@@ -11511,6 +11553,7 @@ static int rth_record_present(uint16_t op, int n, const int32_t *v) {
+         }
+     }
+     hd.slide = psx_rewind_slide();
++    hd.hint3 = (hd.has & 8) ? s_ov3_hint : 0;
+     hd.nargs = n;
+     for (int i = 0; i < n && i < 8; i++) hd.args[i] = v[i];
+     size_t bytes = sizeof hd;
+@@ -11564,6 +11607,7 @@ static void rth_present_payload(uint16_t op, const uint8_t *p) {
+     s_rth_ov.valid = 1;
+     s_rth_ov.needs_present = hd.needs_present;
+     s_rth_ov.slide = hd.slide;
++    s_rth_ov.hint3 = hd.hint3;
+     for (int i = 0; i < 5; i++)
+         if (hd.has & (1 << i)) {
+             s_rth_ov.px[i] = (const uint32_t *)q;
+@@ -13401,6 +13445,7 @@ static void fg_generate_timed(double t) {
+         s_rth_ov.valid = 1;
+         s_rth_ov.needs_present = hd.needs_present;
+         s_rth_ov.slide = hd.slide;
++        s_rth_ov.hint3 = hd.hint3;
+         for (int i = 0; i < 5; i++)
+             if (hd.has & (1 << i)) {
+                 s_rth_ov.px[i] = (const uint32_t *)qq;
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index f5edde4..0908971 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -1562,6 +1562,7 @@ static double        g_host_refresh_hz = 0.0;
+ static double        g_host_refresh_max_hz = 0.0;   /* panel maximum (VRR) */
+ static constexpr double PSX_FRAME_PERIOD_MS = 1000.0 / 59.94;
+ static double        g_guest_frame_period_ms = PSX_FRAME_PERIOD_MS;
++extern "C" void gpu_bgfill_vblank(void);
+ #if defined(__ANDROID__)
+ #include <dlfcn.h>
+ #include <time.h>
+@@ -8700,6 +8701,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+ 
+     psx_dbgov_frame_end();
+     gpu_hd_textures_poll_async();   /* a live pack switch opened in the background */
++    gpu_bgfill_vblank();   /* PSX_PILLARBOX_FILL=bg: screens composed in VRAM */
+ #if defined(__ANDROID__)
+     android_perf_hint_frame(g_guest_frame_period_ms);
+ #endif
+-- 
+2.56.1
+

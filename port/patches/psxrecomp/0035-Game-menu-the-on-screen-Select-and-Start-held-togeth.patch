@@ -1,0 +1,34 @@
+From deb57c238a7b70ed50070f5a42cf61897688ead4 Mon Sep 17 00:00:00 2001
+From: obaidr1 <147771377+obaidr1@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 00:20:17 +0100
+Subject: [PATCH 35/44] Game menu: the on-screen Select and Start held together
+ open it too
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/src/main.cpp | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index c82ed05..f058dba 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -8125,9 +8125,12 @@ static void savestate_menu_host_pause_loop(void) {
+ /* ---- title in-game menu (psx_game_menu.h) ---------------------------------- */
+ static void game_menu_poll_toggle_buttons(void) {
+     static int was_down;
+-    if (!g_game_menu || !p1_host_present()) { was_down = 0; return; }
+-    const int down = p1_host_button_down(nullptr, SDL_CONTROLLER_BUTTON_BACK) &&
+-                     p1_host_button_down(nullptr, SDL_CONTROLLER_BUTTON_START);
++    if (!g_game_menu) { was_down = 0; return; }
++    /* a pad's Select+Start, or the on-screen Select and Start held together */
++    const uint16_t touch = touch_pad_psx_buttons();
++    const int down = (p1_host_present() && p1_host_button_down(nullptr, SDL_CONTROLLER_BUTTON_BACK) &&
++                      p1_host_button_down(nullptr, SDL_CONTROLLER_BUTTON_START)) ||
++                     ((touch & 0x0001) && (touch & 0x0008));
+     if (down && !was_down && !savestate_menu_open && !psx_rewind_is_open() &&
+         !psx_netplay_active() && !game_menu_open())
+         g_game_menu->open();
+-- 
+2.56.1
+

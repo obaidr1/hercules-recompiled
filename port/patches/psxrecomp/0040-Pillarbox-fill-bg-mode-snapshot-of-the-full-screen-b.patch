@@ -1,0 +1,173 @@
+From dbb67fba68aebfb37983ae85e3459d013a5f4b15 Mon Sep 17 00:00:00 2001
+From: obaidr1 <147771377+obaidr1@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:13:15 +0100
+Subject: [PATCH 40/44] Pillarbox fill: bg mode (snapshot of the full-screen
+ background before anything is drawn on top, mirrored once to each side)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/src/gpu.c             | 35 ++++++++++++++++++
+ runtime/src/gpu_gl_renderer.c | 69 ++++++++++++++++++++++++++++++++++-
+ 2 files changed, 102 insertions(+), 2 deletions(-)
+
+diff --git a/runtime/src/gpu.c b/runtime/src/gpu.c
+index 8101a9e..971dd8d 100644
+--- a/runtime/src/gpu.c
++++ b/runtime/src/gpu.c
+@@ -7101,10 +7101,45 @@ uint64_t gpu_ws_census_seq(void) { return ws_census_seq; }
+ /* Execute a fully-collected GP0 command */
+ static void gp0_dispatch_command(uint8_t opcode);
+ 
++/* PSX_PILLARBOX_FILL=bg (gpu_gl_renderer.c): a frame that starts with textured
++ * rectangles covering the whole display (a title or story screen's
++ * background) has its draw buffer snapshotted when the first other primitive
++ * is about to be drawn on top, so the sides can show the background alone. */
++extern int  gl_renderer_pillarbox_bg_mode(void);
++extern void gl_renderer_bg_snapshot(int x, int y, int w, int h);
++static void bgfill_note(uint8_t op) {
++    static int cov = 0, other = 0;
++    static uint32_t top = 0xFFFFFFFFu, left = 0;
++    if (op < 0x20 || op > 0x7F) return;               /* state, fills, transfers */
++    const int W = (int)ws_disp_w(), H = (int)ws_disp_h();
++    if (op >= 0x64 && op <= 0x67) {
++        int32_t x, y;
++        parse_vertex(gp0_cmd_buf[1], &x, &y);
++        x += draw_offset_x; y += draw_offset_y;
++        const int w = (int)(gp0_cmd_buf[3] & 0x3FF), h = (int)((gp0_cmd_buf[3] >> 16) & 0x1FF);
++        if (top != draw_area_top || left != draw_area_left) { cov = 0; other = 0; top = draw_area_top; left = draw_area_left; }
++        if (y <= (int32_t)draw_area_top && y + h >= (int32_t)draw_area_top + H - 8 &&
++            x >= (int32_t)draw_area_left && x + w <= (int32_t)draw_area_left + W + 8) {
++            if (other) { cov = 0; other = 0; }    /* the next list into the same buffer */
++            cov += w;
++            return;
++        }
++    }
++    if (!other && cov >= W - 8)
++        gl_renderer_bg_snapshot((int)draw_area_left, (int)draw_area_top, W, H);
++    cov = 0;
++    other = 1;
++}
++
+ static void gp0_execute_command(void) {
+     uint8_t opcode = (gp0_cmd_buf[0] >> 24) & 0xFF;
+     gp0_opcode_count[opcode]++;
+     gp0_ring_record(gp0_cmd_buf, gp0_words_needed);
++    {
++        static int bg = -1;
++        if (bg < 0) bg = gr_backend() == GR_BACKEND_OPENGL && gl_renderer_pillarbox_bg_mode();
++        if (bg) bgfill_note(opcode);
++    }
+     extern void ws_bg_phase_note(uint32_t op);
+     ws_bg_phase_note(opcode);   /* native-wide 2D-backdrop stretch: background-phase latch */
+     if (ws_view_camera_addr || g_bg2d_host_size) {
+diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
+index c588790..17c9bb2 100644
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -1729,6 +1729,7 @@ uint64_t gl_renderer_post_aa_passes(void) {
+ 
+ static void touch_gl_release(void);
+ static void side_fill_release(void);
++static void bg_snapshot_release(void);
+ static void post_aa_release(void) {
+     s_paa_prog = 0; s_paa_tex = 0; s_paa_fbo = 0; s_paa_tw = s_paa_th = 0; s_paa_failed = 0;
+ }
+@@ -6808,6 +6809,7 @@ void gl_renderer_shutdown(void) {
+     s_interp_fbo = 0;   /* died with the context */
+     post_aa_release();
+     side_fill_release();
++    bg_snapshot_release();
+     touch_gl_release();
+ }
+ 
+@@ -10211,11 +10213,17 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
+ /*   tile:   the outermost 10 of 320 columns on each side, copied side by side
+  *           (never mirrored) until the screen edge (the Hercules launcher's
+  *           choice on Android). */
+-static int pillarbox_fill_mode(void) {   /* 0 off, 1 mirror, 2 flat, 3 tile */
++/*   bg:     the picture's BACKGROUND alone (snapshotted right after the game
++ *           drew its full-screen background, before anything on top of it, see
++ *           gl_renderer_bg_snapshot), once mirrored to the left and once to the
++ *           right; sprites, titles and text stay only in the middle. Screens
++ *           without such a background (movies, menus) keep black sides. */
++int gl_renderer_pillarbox_bg_mode(void);
++static int pillarbox_fill_mode(void) {   /* 0 off, 1 mirror, 2 flat, 3 tile, 4 bg */
+     static int mode = -1;
+     if (mode < 0) {
+         const char *e = getenv("PSX_PILLARBOX_FILL");
+-        mode = !e ? 0 : strcmp(e, "mirror") == 0 ? 1 : strcmp(e, "flat") == 0 ? 2 : strcmp(e, "tile") == 0 ? 3 : 0;
++        mode = !e ? 0 : strcmp(e, "mirror") == 0 ? 1 : strcmp(e, "flat") == 0 ? 2 : strcmp(e, "tile") == 0 ? 3 : strcmp(e, "bg") == 0 ? 4 : 0;
+     }
+     return mode;
+ }
+@@ -10300,10 +10308,67 @@ static void present_side_flat(GLuint tex, float tex_w, float tex_h, int x, int y
+     present_target_quad(s_sfill_tex, 2.0f, (float)h, 1, 0, 1, h, 1, lx + lw, ly, lx, lh, 0, 1, 1);
+ }
+ 
++/* bg fill: the snapshot of the draw buffer right after the background. */
++static GLuint s_bgs_tex = 0, s_bgs_fbo = 0;
++static int    s_bgs_tw = 0, s_bgs_th = 0, s_bgs_age = 1000;
++
++int gl_renderer_pillarbox_bg_mode(void) { return pillarbox_fill_mode() == 4; }
++
++static void bg_snapshot_release(void) { s_bgs_tex = 0; s_bgs_fbo = 0; s_bgs_tw = s_bgs_th = 0; s_bgs_age = 1000; }
++
++/* gpu.c calls this when the full-screen background rectangles of a frame are
++ * drawn and the next primitive is about to go on top: copy the draw buffer's
++ * [x, y, w, h] (native units) out of the hr surface. */
++void gl_renderer_bg_snapshot(int x, int y, int w, int h) {
++    GL_RT_SYNC("bg_snapshot");
++    if (!s_ctx || !s_raster_ok || s_hiw || !s_hr_fbo || w < 16 || h < 16) return;
++    flush_flat_batch();
++    flush_tex_batch();
++    flush_line_batch();
++    flush_cpu_upload();
++    const int S = s_out_scale > 0 ? s_out_scale : 1, cw = w * S, ch = h * S;
++    p_glActiveTexture(PSXGL_TEXTURE0);
++    if (!s_bgs_tex || s_bgs_tw != cw || s_bgs_th != ch) {
++        if (!s_bgs_tex) glGenTextures(1, &s_bgs_tex);
++        if (!s_bgs_fbo) p_glGenFramebuffers(1, &s_bgs_fbo);
++        glBindTexture(GL_TEXTURE_2D, s_bgs_tex);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, cw, ch, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        p_glBindFramebuffer(PSXGL_FRAMEBUFFER, s_bgs_fbo);
++        p_glFramebufferTexture2D(PSXGL_FRAMEBUFFER, PSXGL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_bgs_tex, 0);
++        s_bgs_tw = cw; s_bgs_th = ch;
++    }
++    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, s_hr_fbo);
++    p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, s_bgs_fbo);
++    glDisable(GL_SCISSOR_TEST);
++    p_glBlitFramebuffer(x * S, y * S, (x + w) * S, (y + h) * S, 0, 0, cw, ch, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
++    p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, 0);
++    s_bgs_age = 0;
++}
++
++/* Left: the background mirrored, its seam at the picture's left edge; right
++ * likewise. A snapshot older than a few presents is not this screen's. */
++static void present_side_bg(int linear, int lx, int ly, int lw, int lh) {
++    const int fresh = s_bgs_age <= 3;
++    if (s_bgs_age < 1000) s_bgs_age++;
++    if (!fresh || !s_bgs_tex) return;
++    s_ptq_hflip = 1;
++    present_target_quad(s_bgs_tex, (float)s_bgs_tw, (float)s_bgs_th, 0, 0, s_bgs_tw, s_bgs_th, linear,
++                        lx - lw, ly, lw, lh, 1, 1, 1);
++    present_target_quad(s_bgs_tex, (float)s_bgs_tw, (float)s_bgs_th, 0, 0, s_bgs_tw, s_bgs_th, linear,
++                        lx + lw, ly, lw, lh, 1, 1, 1);
++    s_ptq_hflip = 0;
++}
++
+ static void present_side_mirror(GLuint tex, float tex_w, float tex_h, int x, int y, int w, int h,
+                                 int linear, int lx, int ly, int lw, int lh, int src_scale) {
+     if (!pillarbox_mirror_on() || lx <= 0 || w < 32 || lw <= 0) return;
+     if (pillarbox_fill_mode() == 2) { present_side_flat(tex, tex_w, tex_h, x, y, w, h, lx, ly, lw, lh); return; }
++    if (pillarbox_fill_mode() == 4) { present_side_bg(linear, lx, ly, lw, lh); return; }
+     const int tile = pillarbox_fill_mode() == 3;
+     const int strip = w * (tile ? 10 : 48) / 320, strip_px = (int)((float)lw * strip / w + 0.5f), right = 2 * lx + lw;
+     if (strip_px <= 0) return;
+-- 
+2.56.1
+

@@ -1,0 +1,150 @@
+From 4ddda95677c7d751429c092a6882b9c880feb010 Mon Sep 17 00:00:00 2001
+From: obaidr1 <147771377+obaidr1@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 22:57:19 +0100
+Subject: [PATCH 38/44] Pillarbox fill: flat mode (per-line average of the
+ outer columns), no repeated content
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/src/gpu_gl_renderer.c | 106 +++++++++++++++++++++++++++++++---
+ 1 file changed, 98 insertions(+), 8 deletions(-)
+
+diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
+index 180df6d..5dff2c5 100644
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -1728,6 +1728,7 @@ uint64_t gl_renderer_post_aa_passes(void) {
+ }
+ 
+ static void touch_gl_release(void);
++static void side_fill_release(void);
+ static void post_aa_release(void) {
+     s_paa_prog = 0; s_paa_tex = 0; s_paa_fbo = 0; s_paa_tw = s_paa_th = 0; s_paa_failed = 0;
+ }
+@@ -6806,6 +6807,7 @@ void gl_renderer_shutdown(void) {
+     s_hold_th = 0;
+     s_interp_fbo = 0;   /* died with the context */
+     post_aa_release();
++    side_fill_release();
+     touch_gl_release();
+ }
+ 
+@@ -10199,19 +10201,107 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
+     p_glUseProgram(0);
+ }
+ 
+-/* PSX_PILLARBOX_FILL=mirror (the Hercules launcher sets it on Android): a 4:3
+- * picture on a wide screen (title and story screens, movies) gets no black
+- * bars; its outer strips (48 of 320 columns) continue it sideways, mirrored
+- * back and forth -- the launcher's backgrounds do the same. */
+-static int pillarbox_mirror_on(void) {
+-    static int on = -1;
+-    if (on < 0) { const char *e = getenv("PSX_PILLARBOX_FILL"); on = e && strcmp(e, "mirror") == 0; }
+-    return on;
++/* PSX_PILLARBOX_FILL: what fills the sides of a 4:3 picture on a wide screen
++ * (title and story screens, movies) instead of black bars.
++ *   mirror: its outer strips (48 of 320 columns) continue it sideways, mirrored
++ *           back and forth -- repeats the picture's content (text, figures).
++ *   flat:   a flat continuation of its background: per display line the soft
++ *           average of the outermost columns, stretched to the screen edge, so
++ *           nothing of the picture is repeated (the Hercules launcher's choice
++ *           on Android). */
++static int pillarbox_fill_mode(void) {   /* 0 off, 1 mirror, 2 flat */
++    static int mode = -1;
++    if (mode < 0) {
++        const char *e = getenv("PSX_PILLARBOX_FILL");
++        mode = !e ? 0 : strcmp(e, "mirror") == 0 ? 1 : strcmp(e, "flat") == 0 ? 2 : 0;
++    }
++    return mode;
++}
++static int pillarbox_mirror_on(void) { return pillarbox_fill_mode() != 0; }
++
++/* flat fill: a 2 x h texture (column 0 = left side, 1 = right side, one row
++ * per display line), filled from the frame each present by a tiny pass, then
++ * stretched over the side areas. */
++static GLuint s_sfill_prog = 0, s_sfill_tex = 0, s_sfill_fbo = 0;
++static GLint  s_sfill_uTex = -1, s_sfill_uUvRect = -1, s_sfill_uStrip = -1, s_sfill_uDv = -1;
++static int    s_sfill_h = 0, s_sfill_failed = 0;
++static const char *SIDE_FILL_FS =
++    "#version 330\n"
++    "in vec2 v_uv; out vec4 o;\n"
++    "uniform sampler2D u_tex; uniform vec2 u_strip; uniform float u_dv;\n"
++    "void main(){\n"
++    "  vec3 s = vec3(0.0); float n = 0.0;\n"
++    "  for (int j = -6; j <= 6; ++j) {\n"
++    "    float w = 1.0 - abs(float(j)) / 7.0;\n"
++    "    for (int i = 0; i < 16; ++i) {\n"
++    "      float u = mix(u_strip.x, u_strip.y, (float(i) + 0.5) / 16.0);\n"
++    "      s += w * textureLod(u_tex, vec2(u, v_uv.y + float(j) * u_dv), 0.0).rgb; n += w;\n"
++    "    }\n"
++    "  }\n"
++    "  o = vec4(s / n, 1.0);\n"
++    "}\n";
++
++static void side_fill_release(void) {
++    s_sfill_prog = 0; s_sfill_tex = 0; s_sfill_fbo = 0; s_sfill_h = 0; s_sfill_failed = 0;
++}
++
++static void present_side_flat(GLuint tex, float tex_w, float tex_h, int x, int y, int w, int h,
++                              int lx, int ly, int lw, int lh) {
++    if (s_sfill_failed || h <= 0) return;
++    if (!s_sfill_prog) {
++        s_sfill_prog = build_program(PRESENT_VS, SIDE_FILL_FS);
++        if (!s_sfill_prog) { s_sfill_failed = 1; return; }
++        s_sfill_uTex = p_glGetUniformLocation(s_sfill_prog, "u_tex");
++        s_sfill_uUvRect = p_glGetUniformLocation(s_sfill_prog, "u_uv_rect");
++        s_sfill_uStrip = p_glGetUniformLocation(s_sfill_prog, "u_strip");
++        s_sfill_uDv = p_glGetUniformLocation(s_sfill_prog, "u_dv");
++    }
++    p_glActiveTexture(PSXGL_TEXTURE0);
++    if (!s_sfill_tex || s_sfill_h != h) {
++        if (!s_sfill_tex) glGenTextures(1, &s_sfill_tex);
++        glBindTexture(GL_TEXTURE_2D, s_sfill_tex);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        if (!s_sfill_fbo) p_glGenFramebuffers(1, &s_sfill_fbo);
++        p_glBindFramebuffer(PSXGL_FRAMEBUFFER, s_sfill_fbo);
++        p_glFramebufferTexture2D(PSXGL_FRAMEBUFFER, PSXGL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_sfill_tex, 0);
++        s_sfill_h = h;
++    }
++    /* pass: sample the frame's outer columns (2 in from the edge, 24 wide of 320) */
++    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, s_sfill_fbo);
++    glDisable(GL_SCISSOR_TEST);
++    glDisable(GL_BLEND);
++    glBindTexture(GL_TEXTURE_2D, tex);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    p_glUseProgram(s_sfill_prog);
++    p_glUniform1i(s_sfill_uTex, 0);
++    p_glUniform1f(s_sfill_uDv, 1.0f / tex_h);
++    p_glUniform4f(s_sfill_uUvRect, 0.0f, (float)y / tex_h, 0.0f, (float)(y + h) / tex_h);
++    {
++        const float in = (float)w * 2.0f / 320.0f, sw = (float)w * 24.0f / 320.0f;
++        p_glBindVertexArray(s_present_vao);
++        glViewport(0, 0, 1, h);
++        p_glUniform2f(s_sfill_uStrip, ((float)x + in) / tex_w, ((float)x + in + sw) / tex_w);
++        glDrawArrays(GL_TRIANGLES, 0, 3);
++        glViewport(1, 0, 1, h);
++        p_glUniform2f(s_sfill_uStrip, ((float)(x + w) - in - sw) / tex_w, ((float)(x + w) - in) / tex_w);
++        glDrawArrays(GL_TRIANGLES, 0, 3);
++        p_glBindVertexArray(0);
++    }
++    p_glUseProgram(0);
++    /* stretch: the fill rows are bottom-up like the drawable (v_flip 0) */
++    present_target_quad(s_sfill_tex, 2.0f, (float)h, 0, 0, 1, h, 1, 0, ly, lx, lh, 0, 1, 1);
++    present_target_quad(s_sfill_tex, 2.0f, (float)h, 1, 0, 1, h, 1, lx + lw, ly, lx, lh, 0, 1, 1);
+ }
+ 
+ static void present_side_mirror(GLuint tex, float tex_w, float tex_h, int x, int y, int w, int h,
+                                 int linear, int lx, int ly, int lw, int lh, int src_scale) {
+     if (!pillarbox_mirror_on() || lx <= 0 || w < 32 || lw <= 0) return;
++    if (pillarbox_fill_mode() == 2) { present_side_flat(tex, tex_w, tex_h, x, y, w, h, lx, ly, lw, lh); return; }
+     const int strip = w * 48 / 320, strip_px = (int)((float)lw * strip / w + 0.5f), right = 2 * lx + lw;
+     if (strip_px <= 0) return;
+     int k = 0;
+-- 
+2.56.1
+

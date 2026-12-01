@@ -1,0 +1,323 @@
+From 72f8ad2969f2e434184be7397f54946e206adb42 Mon Sep 17 00:00:00 2001
+From: obaidr1 <147771377+obaidr1@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 02:23:00 +0100
+Subject: [PATCH 36/44] HD textures: no SD fallback while sprite PNGs decode
+
+New sprite images were decoded on one background thread behind a level's
+~1 MB tiles; until ready the renderer drew the disc's pixels, so every new
+animation frame (and Hercules' post-hit flash) flickered between HD and SD.
+- small PNGs (<=96 KB) are decoded right away in the draw path, at most
+  24 per 16 ms (Android 4); level pages stay on the workers
+- up to 3 extra decode threads (Android 1); dumps stay on the main worker
+- bigger caches on PC (512 MB / 8192 images / GL 1024), Android 2048 images
+- pack entry limit 262144 -> 524288 (ST twins for every palette)
+Level 3: frames with SD fallback 160/586 -> 10/582.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/include/duckstation_texture_pack.h |  8 +-
+ runtime/src/duckstation_texture_pack.cpp   | 90 +++++++++++++++++++---
+ runtime/src/gpu_gl_renderer.c              |  8 ++
+ runtime/src/gpu_hd_textures.cpp            | 28 ++++++-
+ 4 files changed, 120 insertions(+), 14 deletions(-)
+
+diff --git a/runtime/include/duckstation_texture_pack.h b/runtime/include/duckstation_texture_pack.h
+index e2a8bf0..2508fb4 100644
+--- a/runtime/include/duckstation_texture_pack.h
++++ b/runtime/include/duckstation_texture_pack.h
+@@ -178,7 +178,8 @@ int duck_texture_pack_match_parts(DuckTexturePack* pack,
+                                   DuckTextureMatch* out_matches,
+                                   size_t capacity, size_t* out_count);
+ 
+-/* One bounded background worker; no PNG decoding in the render thread.
++/* Bounded background workers (PC: up to 4 decode threads). The render thread
++ * decodes only small sprite PNGs, a few per frame (duck_texture_pack_decode_now).
+  * Pixels retain raw DuckStation alpha bytes. The renderer interprets the
+  * key.semitransparent flag; this is not conventional opacity for ST names.
+  * Release the lease even after pack destruction. */
+@@ -187,6 +188,11 @@ int duck_texture_pack_request_decode(DuckTexturePack* pack, uint64_t entry_id);
+ int duck_texture_pack_acquire_decoded(DuckTexturePack* pack, uint64_t entry_id,
+                                      DuckTexturePixels* out_pixels);
+ void duck_texture_pixels_release(DuckTexturePixels* pixels);
++/* Decode one small replacement right now on the calling thread (PNG file of at
++ * most max_encoded bytes). For sprite blocks whose first frames would
++ * otherwise show the disc's pixels while the worker catches up. Returns
++ * HD_TEXTURE_LOOKUP_FOUND when the image is ready afterwards. */
++int duck_texture_pack_decode_now(DuckTexturePack* pack, uint64_t entry_id, size_t max_encoded);
+ 
+ /* Records a draw's used region and captured palette, unioning nested crops
+  * until the upload/page retires or a flush occurs. Upload-only by default;
+diff --git a/runtime/src/duckstation_texture_pack.cpp b/runtime/src/duckstation_texture_pack.cpp
+index 7ea6156..1a6811d 100644
+--- a/runtime/src/duckstation_texture_pack.cpp
++++ b/runtime/src/duckstation_texture_pack.cpp
+@@ -39,13 +39,28 @@
+ namespace fs = std::filesystem;
+ namespace {
+ constexpr size_t kWords = 1024u * 512u;
+-constexpr size_t kMaxEntries = 262144;
++constexpr size_t kMaxEntries = 524288;   /* was 262144; ST twins for every palette of the redrawn Hercules sheets */
+ constexpr size_t kMaxUploads = 8192;
+ constexpr size_t kMaxRectCache = 256;
+ constexpr size_t kMaxDumps = 8192;
+ constexpr size_t kMaxDumpQueue = 8;
+ constexpr size_t kMaxDecodeQueue = 32;
++/* Decoded replacement images. One 5x level page is ~20 MB, so 64 MB thrashed:
++ * Hercules' post-hit flash (P8 + STP8 images every other frame) got evicted
++ * and re-decoded each frame and fell back to the disc pixels. */
++#if defined(__ANDROID__)
+ constexpr size_t kDefaultBudget = 64u * 1024u * 1024u;
++#else
++constexpr size_t kDefaultBudget = 512u * 1024u * 1024u;
++#endif
++/* Decoded images kept (count). A level with all its objects asks for ~600
++ * different images within seconds; 512 made the LRU evict images that were
++ * drawn every other frame, which then showed the disc pixels for a frame. */
++#if defined(__ANDROID__)
++constexpr size_t kMaxDecodedEntries = 2048;
++#else
++constexpr size_t kMaxDecodedEntries = 8192;
++#endif
+ constexpr size_t kMaxEncoded = 64u * 1024u * 1024u;
+ constexpr size_t kMaxSnapshots = 64u * 1024u * 1024u;
+ constexpr size_t kMaxPaletteRecords = 8192;
+@@ -237,6 +252,7 @@ struct Worker {
+     std::deque<uint64_t> decode_queue;
+     std::deque<Dump> dump_queue;
+     std::thread thread;
++    std::vector<std::thread> helpers;   /* decode-only threads (dumps stay on `thread`) */
+     size_t budget = kDefaultBudget, used = 0;
+     size_t dump_bytes = 0;
+     uint64_t tick = 0;
+@@ -248,6 +264,7 @@ struct Worker {
+         { std::lock_guard<std::mutex> lock(mutex); stop = true; }
+         wake.notify_all();
+         if (thread.joinable()) thread.join();
++        for (auto& h : helpers) if (h.joinable()) h.join();
+     }
+     void evict(size_t incoming) {
+         while (used + incoming > budget) {
+@@ -263,7 +280,7 @@ struct Worker {
+     }
+ };
+ 
+-void worker_main(Worker* w) {
++void worker_main(Worker* w, bool decode_only) {
+ #ifdef _WIN32
+     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+ #endif
+@@ -271,10 +288,11 @@ void worker_main(Worker* w) {
+         uint64_t id = 0; std::string path; Dump dump; size_t budget = 0;
+         {
+             std::unique_lock<std::mutex> lock(w->mutex);
+-            w->wake.wait(lock, [&] { return w->stop || !w->decode_queue.empty() || !w->dump_queue.empty(); });
++            w->wake.wait(lock, [&] { return w->stop || !w->decode_queue.empty() || (!decode_only && !w->dump_queue.empty()); });
+             /* Finish queued dumps on shutdown so the final frame is durable. */
+-            if (w->stop && w->dump_queue.empty()) return;
+-            if (!w->stop && w->dump_queue.empty() && !w->decode_queue.empty()) {
++            if (w->stop && (decode_only || w->dump_queue.empty())) return;
++            if (decode_only && w->decode_queue.empty()) continue;
++            if (!w->stop && (decode_only || w->dump_queue.empty()) && !w->decode_queue.empty()) {
+                 id = w->decode_queue.front(); w->decode_queue.pop_front();
+                 auto it = w->decoded.find(id);
+                 if (it == w->decoded.end()) continue;
+@@ -304,6 +322,7 @@ void worker_main(Worker* w) {
+             std::lock_guard<std::mutex> lock(w->mutex);
+             auto it = w->decoded.find(id);
+             if (it == w->decoded.end()) continue;
++            if (it->second.status == DecodeStatus::Ready) continue;   /* decode_now was faster */
+             if (image) w->evict(image->rgba.size());
+             if (!image || w->used + image->rgba.size() > w->budget) { it->second.status = DecodeStatus::Failed; continue; }
+             w->used += image->rgba.size(); it->second.image = std::move(image);
+@@ -395,7 +414,7 @@ void add_entry(DuckTexturePack& p, const DuckTextureKey& key, const fs::path& pa
+         if (!entry.ambiguous) { entry.ambiguous = true; ++p.ambiguous; }
+         return;
+     }
+-    if (p.entries.size() >= kMaxEntries) throw std::runtime_error("texture replacement entry limit (262144) exceeded");
++    if (p.entries.size() >= kMaxEntries) throw std::runtime_error("texture replacement entry limit (524288) exceeded");
+     p.by_name.emplace(name, p.entries.size());
+     if (key.kind == DUCK_TEXTURE_UPLOAD) p.uploads_by_hash[key.depth][key.source_hash].push_back(p.entries.size());
+     else {
+@@ -519,11 +538,27 @@ uint64_t snapshot_hash(const Source& source, Rect crop) {
+     }
+     return XXH3_64bits_digest(&state);
+ }
++void start_worker(Worker& w) {
++    /* Decoding runs on several threads: one thread could not keep up with a
++     * level's start (hundreds of PNGs) and the frames that changed Hercules'
++     * animation waited in the queue -- drawn with the disc's pixels meanwhile
++     * (the "flicker" between HD and original sprites). Dumps stay on one. */
++    if (!w.thread.joinable()) w.thread = std::thread(worker_main,&w,false);
++    if (w.helpers.empty()) {
++#if defined(__ANDROID__)
++        const unsigned extra = 1;
++#else
++        const unsigned hw = std::thread::hardware_concurrency();
++        const unsigned extra = hw > 4 ? 3 : (hw > 2 ? 1 : 0);
++#endif
++        for (unsigned i = 0; i < extra; ++i) w.helpers.emplace_back(worker_main,&w,true);
++    }
++}
+ bool enqueue_dump(DuckTexturePack& p, const std::string& name, std::shared_ptr<Image> image) {
+     if (p.dump_history->names.count(name)) return true;
+     Worker& w = p.worker;
+     std::unique_lock<std::mutex> lock(w.mutex);
+-    if (!w.thread.joinable()) w.thread = std::thread(worker_main,&w);
++    start_worker(w);
+     const size_t bytes = image->rgba.size();
+     w.wake.wait(lock,[&] { return !w.dump_error.empty() ||
+         (w.dump_queue.size() < kMaxDumpQueue && w.dump_bytes+bytes <= kMaxDumpBytes); });
+@@ -535,7 +570,7 @@ bool enqueue_dump(DuckTexturePack& p, const std::string& name, std::shared_ptr<I
+     w.dump_bytes += bytes;
+     w.dump_queue.push_back({p.dumps/(name+".png"),std::move(image)});
+     ++p.queued_dumps;
+-    w.wake.notify_one();
++    w.wake.notify_all();
+     return true;
+ }
+ bool finalize_source(DuckTexturePack& p, Source& source, bool keep_observations = false) {
+@@ -787,7 +822,7 @@ int duck_texture_pack_create(const char* root, DuckTexturePack** out, char* erro
+                     const std::string name = it->path().filename().u8string();
+                     if (name.rfind("texupload-", 0) != 0 && name.rfind("texpage-", 0) != 0 && name.rfind("vram-write-", 0) != 0) continue;
+                     if (!image_extension(it->path())) { note(*p, "unsupported replacement image format"); continue; }
+-                    if (paths.size() >= kMaxEntries) throw std::runtime_error("texture replacement file limit (262144) exceeded");
++                    if (paths.size() >= kMaxEntries) throw std::runtime_error("texture replacement file limit (524288) exceeded");
+                     paths.push_back(it->path());
+                 }
+             }
+@@ -1302,7 +1337,7 @@ int duck_texture_pack_request_decode(DuckTexturePack* p, uint64_t id) {
+         }
+         if (!w.budget) return HD_TEXTURE_LOOKUP_ERROR;
+         if (w.decode_queue.size() >= kMaxDecodeQueue) return HD_TEXTURE_LOOKUP_NONE;
+-        if (w.decoded.size() >= 512) {
++        if (w.decoded.size() >= kMaxDecodedEntries) {
+             auto victim = w.decoded.end();
+             for (auto item = w.decoded.begin(); item != w.decoded.end(); ++item)
+                 if ((item->second.status == DecodeStatus::Ready || item->second.status == DecodeStatus::Failed) &&
+@@ -1311,9 +1346,9 @@ int duck_texture_pack_request_decode(DuckTexturePack* p, uint64_t id) {
+             if (victim->second.image) w.used -= victim->second.image->rgba.size();
+             w.decoded.erase(victim);
+         }
+-        if (!w.thread.joinable()) w.thread = std::thread(worker_main,&w);
++        start_worker(w);
+         w.decoded[id].path = p->entries[id-1].path; w.decode_queue.push_back(id);
+-        w.wake.notify_one(); return HD_TEXTURE_LOOKUP_NONE;
++        w.wake.notify_all(); return HD_TEXTURE_LOOKUP_NONE;
+     } catch (...) { return HD_TEXTURE_LOOKUP_ERROR; }
+ }
+ int duck_texture_pack_acquire_decoded(DuckTexturePack* p, uint64_t id, DuckTexturePixels* out) {
+@@ -1328,6 +1363,37 @@ int duck_texture_pack_acquire_decoded(DuckTexturePack* p, uint64_t id, DuckTextu
+         out->height = lease->image->h; out->stride = out->width * 4; return HD_TEXTURE_LOOKUP_FOUND;
+     } catch (...) { return HD_TEXTURE_LOOKUP_ERROR; }
+ }
++int duck_texture_pack_decode_now(DuckTexturePack* p, uint64_t id, size_t max_encoded) {
++    if (!p || !id || id > p->entries.size() || p->entries[id-1].ambiguous) return HD_TEXTURE_LOOKUP_ERROR;
++    try {
++        Worker& w = p->worker; std::string path; size_t budget = 0;
++        {
++            std::lock_guard<std::mutex> lock(w.mutex);
++            auto it = w.decoded.find(id);
++            if (it != w.decoded.end() && it->second.status == DecodeStatus::Ready) return HD_TEXTURE_LOOKUP_FOUND;
++            if (it != w.decoded.end() && it->second.status == DecodeStatus::Failed) return HD_TEXTURE_LOOKUP_ERROR;
++            path = p->entries[id-1].path; budget = w.budget;
++        }
++        std::ifstream input(fs::u8path(path), std::ios::binary | std::ios::ate);
++        const auto length = input ? input.tellg() : std::streampos(-1);
++        if (length <= 0 || static_cast<uint64_t>(length) > max_encoded) return HD_TEXTURE_LOOKUP_NONE;
++        std::vector<uint8_t> encoded(static_cast<size_t>(length));
++        input.seekg(0);
++        DecodedTextureImage decoded; std::string error;
++        if (!input.read(reinterpret_cast<char*>(encoded.data()), length) ||
++            !texture_image_decode(encoded.data(),encoded.size(),budget,decoded,error)) return HD_TEXTURE_LOOKUP_NONE;
++        auto image = std::make_shared<Image>(); image->w = decoded.width; image->h = decoded.height;
++        image->rgba = std::move(decoded.rgba);
++        std::lock_guard<std::mutex> lock(w.mutex);
++        auto& slot = w.decoded[id];
++        if (slot.status == DecodeStatus::Ready) return HD_TEXTURE_LOOKUP_FOUND;   /* the worker was faster */
++        w.evict(image->rgba.size());
++        if (w.used + image->rgba.size() > w.budget) return HD_TEXTURE_LOOKUP_NONE;
++        w.used += image->rgba.size(); slot.path = path; slot.image = std::move(image);
++        ++w.decoded_images; slot.status = DecodeStatus::Ready; slot.use = ++w.tick;
++        return HD_TEXTURE_LOOKUP_FOUND;
++    } catch (...) { return HD_TEXTURE_LOOKUP_ERROR; }
++}
+ void duck_texture_pixels_release(DuckTexturePixels* p) { if (p) { delete static_cast<Lease*>(p->lease); *p = {}; } }
+ 
+ int duck_texture_pack_dump_draw(DuckTexturePack* p, const HdTextureDrawQuery* q, int st, char* error, size_t capacity) {
+diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
+index 6c96936..180df6d 100644
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -3753,8 +3753,16 @@ static int   s_tb_mask = 0, s_tb_filter = 0;
+ static GLuint s_tb_bank_tex;
+ static GLuint s_tb_hd_tex;
+ 
++#if defined(__ANDROID__)
+ #define HD_GL_CACHE_CAP 256
++#else
++#define HD_GL_CACHE_CAP 1024
++#endif
++#if defined(__ANDROID__)
+ #define HD_GL_CACHE_BUDGET (128u * 1024u * 1024u)
++#else
++#define HD_GL_CACHE_BUDGET (512u * 1024u * 1024u)   /* see kDefaultBudget (duckstation_texture_pack.cpp) */
++#endif
+ typedef struct HdGlTexture {
+     uint64_t generation, key;
+     uint64_t last_use;
+diff --git a/runtime/src/gpu_hd_textures.cpp b/runtime/src/gpu_hd_textures.cpp
+index 61d8d0a..4dcc4b3 100644
+--- a/runtime/src/gpu_hd_textures.cpp
++++ b/runtime/src/gpu_hd_textures.cpp
+@@ -8,6 +8,7 @@
+ #include <array>
+ #include <cmath>
+ #include <vector>
++#include <chrono>
+ #include <cstdio>
+ #include <cstdint>
+ #include <cstdlib>
+@@ -559,6 +560,23 @@ extern "C" void gpu_hd_textures_restage(void) {
+             hd_texture_pack_track_upload(session->beetle, r[0], r[1], r[2], r[3], words.data(), count, nullptr);
+     }
+ }
++/* Synchronous decodes allowed per presented frame (see acquire_draw). */
++constexpr size_t kSyncDecodeMaxBytes = 96u * 1024u;
++#if defined(__ANDROID__)
++constexpr int kSyncDecodesPerFrame = 4;
++#else
++constexpr int kSyncDecodesPerFrame = 24;
++#endif
++static int64_t s_sync_window = -1;
++static int s_sync_used = 0;
++static bool sync_decode_allowance() {   /* per 16 ms window, i.e. about per frame */
++    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count() / 16;
++    if (now != s_sync_window) { s_sync_window = now; s_sync_used = 0; }
++    if (s_sync_used >= kSyncDecodesPerFrame) return false;
++    ++s_sync_used;
++    return true;
++}
+ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
+                                             const int limits[4], uint32_t window,
+                                             int semi, GpuHdTextureImage* image, bool allow_gl_cache) {
+@@ -615,7 +633,15 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
+                     image->stride = image->width * 4u;
+                 } else {
+                     duck_texture_pack_request_decode(session->duck, match.entry_id);
+-                    if (duck_texture_pack_acquire_decoded(session->duck, match.entry_id, &lease->duck) != HD_TEXTURE_LOOKUP_FOUND) return 0;
++                    int got = duck_texture_pack_acquire_decoded(session->duck, match.entry_id, &lease->duck);
++                    /* A sprite block's first frames: decode it now (small PNGs, a few
++                     * per frame) instead of drawing the disc's pixels until the
++                     * worker gets to it -- that showed as flicker on every new
++                     * animation frame. Big level pages stay on the worker. */
++                    if (got != HD_TEXTURE_LOOKUP_FOUND && sync_decode_allowance() &&
++                        duck_texture_pack_decode_now(session->duck, match.entry_id, kSyncDecodeMaxBytes) == HD_TEXTURE_LOOKUP_FOUND)
++                        got = duck_texture_pack_acquire_decoded(session->duck, match.entry_id, &lease->duck);
++                    if (got != HD_TEXTURE_LOOKUP_FOUND) return 0;
+                     image->rgba = lease->duck.rgba; image->width = lease->duck.width;
+                     image->height = lease->duck.height; image->stride = lease->duck.stride;
+                 }
+-- 
+2.56.1
+

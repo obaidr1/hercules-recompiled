@@ -1,0 +1,81 @@
+From c0a88e734d7274e5ab2a296584f19bcf9ed0821c Mon Sep 17 00:00:00 2001
+From: obaidr1 <147771377+obaidr1@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 11:00:56 +0100
+Subject: [PATCH 41/44] Android: performance hint session (ADPF) reporting the
+ emulation thread's CPU time per guest frame
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/src/main.cpp | 49 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index f058dba..fd8a74f 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -1562,6 +1562,52 @@ static double        g_host_refresh_hz = 0.0;
+ static double        g_host_refresh_max_hz = 0.0;   /* panel maximum (VRR) */
+ static constexpr double PSX_FRAME_PERIOD_MS = 1000.0 / 59.94;
+ static double        g_guest_frame_period_ms = PSX_FRAME_PERIOD_MS;
++#if defined(__ANDROID__)
++#include <dlfcn.h>
++#include <time.h>
++#include <unistd.h>
++/* Android performance hints (ADPF, API 33+, looked up at run time): the
++ * emulation thread reports each guest frame's CPU time against the frame
++ * period, so the scheduler gives it the clock it needs (instead of guessing
++ * from load). Thread CPU time excludes every wait (vsync, pacing, render
++ * thread), which is what the API expects as the actual work duration. */
++static void android_perf_hint_frame(double period_ms) {
++    typedef void* (*GetManager)(void);
++    typedef void* (*CreateSession)(void*, const int32_t*, size_t, int64_t);
++    typedef int (*ReportActual)(void*, int64_t);
++    typedef int (*UpdateTarget)(void*, int64_t);
++    static int state = 0;                 /* 0 untried, 1 on, -1 unavailable */
++    static void* session = nullptr;
++    static ReportActual report = nullptr;
++    static UpdateTarget update = nullptr;
++    static int64_t target = 0, last_cpu = 0;
++    if (state < 0 || period_ms <= 0.0) return;
++    struct timespec ts;
++    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
++    const int64_t cpu = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
++    const int64_t want = (int64_t)(period_ms * 1e6);
++    if (state == 0) {
++        state = -1;
++        void* lib = dlopen("libandroid.so", RTLD_NOW);
++        if (!lib) return;
++        GetManager get = (GetManager)dlsym(lib, "APerformanceHint_getManager");
++        CreateSession create = (CreateSession)dlsym(lib, "APerformanceHint_createSession");
++        report = (ReportActual)dlsym(lib, "APerformanceHint_reportActualWorkDuration");
++        update = (UpdateTarget)dlsym(lib, "APerformanceHint_updateTargetWorkDuration");
++        void* mgr = get ? get() : nullptr;
++        const int32_t tid = (int32_t)gettid();
++        session = (mgr && create && report) ? create(mgr, &tid, 1, want) : nullptr;
++        if (!session) { fprintf(stderr, "psxrecomp: performance hint unavailable\n"); return; }
++        fprintf(stderr, "psxrecomp: performance hint session on (thread %d, target %.2f ms)\n", tid, period_ms);
++        state = 1; target = want; last_cpu = cpu;
++        return;
++    }
++    if (want != target && update) { update(session, want); target = want; }
++    const int64_t work = cpu - last_cpu;
++    last_cpu = cpu;
++    if (work > 0) report(session, work);
++}
++#endif
+ static double        g_frame_period_ms = PSX_FRAME_PERIOD_MS;
+ static int           g_host_refresh_display_idx = -2;
+ static uint64_t      g_host_refresh_last_probe_ms = 0;
+@@ -8652,6 +8698,9 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
+ #endif
+ 
+     psx_dbgov_frame_end();
++#if defined(__ANDROID__)
++    android_perf_hint_frame(g_guest_frame_period_ms);
++#endif
+     psx_local_mouse_begin(sdl_window, local_mouse_live(override));
+     {
+         /* Outside every debug guard on purpose: production must be measurable. */
+-- 
+2.56.1
+

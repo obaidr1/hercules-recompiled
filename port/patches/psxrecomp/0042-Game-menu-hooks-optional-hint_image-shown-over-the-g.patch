@@ -1,0 +1,67 @@
+From b739080e1e1da95fa76f058c525070889590afbd Mon Sep 17 00:00:00 2001
+From: obaidr1 <147771377+obaidr1@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 11:15:55 +0100
+Subject: [PATCH 42/44] Game menu hooks: optional hint_image shown over the
+ game while the menu is closed
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/include/psx_game_menu.h | 5 +++++
+ runtime/src/gpu_gl_renderer.c   | 3 ++-
+ runtime/src/main.cpp            | 4 ++++
+ 3 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/runtime/include/psx_game_menu.h b/runtime/include/psx_game_menu.h
+index c306a52..a684158 100644
+--- a/runtime/include/psx_game_menu.h
++++ b/runtime/include/psx_game_menu.h
+@@ -31,12 +31,17 @@ typedef struct PsxGameMenuHooks {
+     /* optional: leave the game for the launcher (what the menu's own "quit"
+      * does); used by psx_mod_request_return_to_launcher. NULL: psx_host_quit. */
+     void (*leave_game)(void);
++    /* optional: a small hint over the running game while the menu is CLOSED
++     * (e.g. how to open it, during the game's own pause screen); same image
++     * format as image, transparent where nothing is drawn; 0 = nothing. */
++    int  (*hint_image)(const uint32_t **pixels, int *w, int *h);
+ } PsxGameMenuHooks;
+ 
+ void psx_game_menu_register(const PsxGameMenuHooks *hooks);
+ 
+ /* host side, for the menu */
+ int      psx_game_menu_overlay_image(const uint32_t **pixels, int *w, int *h);
++int      psx_game_menu_hint_image(const uint32_t **pixels, int *w, int *h);   /* menu closed */
+ int      psx_game_menu_visible(void);                   /* 1 while the menu is open */
+ void     psx_host_window_size(int *w, int *h);         /* drawable pixels */
+ uint32_t psx_host_p1_buttons(void);                     /* SDL gamepad button mask, P1 */
+diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
+index 17c9bb2..c81e5f3 100644
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -9587,7 +9587,8 @@ static int ov_image(int i, const uint32_t **px, int *w, int *h) {
+     case 1: return host_osd_volume_image(px, w, h);
+     case 2: return psx_rewind_overlay_image(px, w, h);
+     case 3: return psx_game_menu_overlay_image(px, w, h) ||
+-                   psx_savestate_menu_overlay_image(px, w, h);
++                   psx_savestate_menu_overlay_image(px, w, h) ||
++                   psx_game_menu_hint_image(px, w, h);
+     default: return psx_dbgov_overlay_image(px, w, h);
+     }
+ }
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index fd8a74f..cce46ba 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -8282,6 +8282,10 @@ extern "C" int psx_game_menu_overlay_image(const uint32_t** px, int* w, int* h)
+     if (!game_menu_open() || !g_game_menu->image) return 0;
+     return g_game_menu->image(px, w, h);
+ }
++extern "C" int psx_game_menu_hint_image(const uint32_t** px, int* w, int* h) {
++    if (!g_game_menu || !g_game_menu->hint_image || game_menu_open()) return 0;
++    return g_game_menu->hint_image(px, w, h);
++}
+ extern "C" void psx_host_window_size(int* w, int* h) {
+     int ww = 0, wh = 0;
+ #if defined(PSX_SDL3)
+-- 
+2.56.1
+

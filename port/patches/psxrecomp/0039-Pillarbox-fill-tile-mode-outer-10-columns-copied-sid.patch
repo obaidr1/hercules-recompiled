@@ -1,0 +1,59 @@
+From 16f7bc54545da37f6c2dddd2a2d23ed2f32b1f22 Mon Sep 17 00:00:00 2001
+From: obaidr1 <147771377+obaidr1@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:00:14 +0100
+Subject: [PATCH 39/44] Pillarbox fill: tile mode (outer 10 columns copied side
+ by side, not mirrored)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/src/gpu_gl_renderer.c | 17 ++++++++++-------
+ 1 file changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
+index 5dff2c5..c588790 100644
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -10207,13 +10207,15 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
+  *           back and forth -- repeats the picture's content (text, figures).
+  *   flat:   a flat continuation of its background: per display line the soft
+  *           average of the outermost columns, stretched to the screen edge, so
+- *           nothing of the picture is repeated (the Hercules launcher's choice
+- *           on Android). */
+-static int pillarbox_fill_mode(void) {   /* 0 off, 1 mirror, 2 flat */
++ *           nothing of the picture is repeated. */
++/*   tile:   the outermost 10 of 320 columns on each side, copied side by side
++ *           (never mirrored) until the screen edge (the Hercules launcher's
++ *           choice on Android). */
++static int pillarbox_fill_mode(void) {   /* 0 off, 1 mirror, 2 flat, 3 tile */
+     static int mode = -1;
+     if (mode < 0) {
+         const char *e = getenv("PSX_PILLARBOX_FILL");
+-        mode = !e ? 0 : strcmp(e, "mirror") == 0 ? 1 : strcmp(e, "flat") == 0 ? 2 : 0;
++        mode = !e ? 0 : strcmp(e, "mirror") == 0 ? 1 : strcmp(e, "flat") == 0 ? 2 : strcmp(e, "tile") == 0 ? 3 : 0;
+     }
+     return mode;
+ }
+@@ -10302,16 +10304,17 @@ static void present_side_mirror(GLuint tex, float tex_w, float tex_h, int x, int
+                                 int linear, int lx, int ly, int lw, int lh, int src_scale) {
+     if (!pillarbox_mirror_on() || lx <= 0 || w < 32 || lw <= 0) return;
+     if (pillarbox_fill_mode() == 2) { present_side_flat(tex, tex_w, tex_h, x, y, w, h, lx, ly, lw, lh); return; }
+-    const int strip = w * 48 / 320, strip_px = (int)((float)lw * strip / w + 0.5f), right = 2 * lx + lw;
++    const int tile = pillarbox_fill_mode() == 3;
++    const int strip = w * (tile ? 10 : 48) / 320, strip_px = (int)((float)lw * strip / w + 0.5f), right = 2 * lx + lw;
+     if (strip_px <= 0) return;
+     int k = 0;
+     for (int px = lx - strip_px; px > -strip_px; px -= strip_px, ++k) {
+-        s_ptq_hflip = !(k & 1);
++        s_ptq_hflip = tile ? 0 : !(k & 1);
+         present_target_quad(tex, tex_w, tex_h, x, y, strip, h, linear, px, ly, strip_px, lh, 1, 1, src_scale);
+     }
+     k = 0;
+     for (int px = lx + lw; px < right; px += strip_px, ++k) {
+-        s_ptq_hflip = !(k & 1);
++        s_ptq_hflip = tile ? 0 : !(k & 1);
+         present_target_quad(tex, tex_w, tex_h, x + w - strip, y, strip, h, linear, px, ly, strip_px, lh, 1, 1,
+                             src_scale);
+     }
+-- 
+2.56.1
+

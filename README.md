@@ -1,6 +1,6 @@
 # Hercules Recompiled
 
-A native PC (Windows and Linux) port of the 1997 PlayStation action game *Disney's
+A native PC (Windows and Linux) and Android port of the 1997 PlayStation action game *Disney's
 Hercules* (all five PAL releases: English, French, German, Italian, Spanish), plus the decompilation work
 behind it. The game logic runs unchanged as statically recompiled code; only
 the platform layer is replaced: 1080p, true 16:9, HD sprites, level textures
@@ -28,6 +28,7 @@ Prebuilt for players who don't want to build it themselves:
 |--------|----------|
 | Windows 10/11 (x64) | [**hercules-recompiled-windows-x64.zip**](https://github.com/obaidr1/hercules-recompiled/releases/latest/download/hercules-recompiled-windows-x64.zip) |
 | Linux (x64, glibc 2.35+: Ubuntu 22.04, Debian 12, Fedora 36 or newer) | [**hercules-recompiled-linux-x64.zip**](https://github.com/obaidr1/hercules-recompiled/releases/latest/download/hercules-recompiled-linux-x64.zip) |
+| Android 10+ (64-bit ARM phones and tablets) | [**hercules-recompiled-android-arm64.apk**](https://github.com/obaidr1/hercules-recompiled/releases/latest/download/hercules-recompiled-android-arm64.apk) |
 
 Checksums and release notes: [latest release](https://github.com/obaidr1/hercules-recompiled/releases/latest).
 
@@ -75,6 +76,19 @@ CC BY-NC-SA 4.0; [HDcube](https://github.com/Venomalia/HDcube)). It needs
 6 GB of free disk space while it runs; afterwards only the finished pack
 (in `mods/texture-packs/`) stays next to the program.
 
+**Android** (from 0.5.9 on): install the APK (allow installing from your
+browser or file manager when asked), start *Hercules Recompiled* and pick your
+disc image, the same PAL releases as above. Touch buttons appear on screen; a
+gamepad works too. **Select + Start** opens the game's menu. HD graphics are a
+smaller phone pack, downloaded after your first game (Wi-Fi only unless you
+switch on *Options → HD → HD OVER MOBILE DATA*).
+
+**Three styles for the figures** (from 0.5.9 on): *Options → HD → CHARACTERS*
+switches between ORIGINAL, HD and CARTOON, also live in the game menu.
+CARTOON is a hand-finished redraw of Hercules, the muses and more (over 1,000
+frames); it is downloaded with the HD graphics, or on its own if you already
+have them.
+
 ## Good to know
 
 - **Speed and frame rate.** From 0.5.5 the PAL releases run at the speed of
@@ -110,7 +124,7 @@ CC BY-NC-SA 4.0; [HDcube](https://github.com/Venomalia/HDcube)). It needs
 | [`decomp/`](decomp) | Decompilation of the main executable and the overlays (splat + GCC 2.7.2 / maspsx, byte-identical rebuild), file-format notes (levels, sprites, videos), tools for extraction, HD upscaling and texture packs |
 | [`port/`](port) | The PC port, built on [psxrecomp](https://github.com/RetroPortingToolKit/psxrecomp): game configuration, game-specific mods (HD sprites, widescreen, level select, skip intro / direct start, NTSC speed) and the launcher |
 | `port/psxrecomp` | Submodule: the upstream framework |
-| [`port/patches/psxrecomp`](port/patches/psxrecomp) | Thirty framework changes this port uses that are not upstream (F3/F4 debug overlays and texture-pack tracking across save states; CRT simulation in the GL present path; a hook that lets the game build in its own launcher; a hook for the game's own in-game menu with live settings; the keyboard alongside the gamepad for Player 1; extra builds per disc release sharing one toolchain; a clean debug-server shutdown; the CRT simulation on blended frames; freezing the F4 inspector's picture to mark objects; semi-transparent draws keeping the original texture; NTSC timing for a PAL game as a mod option; the Android build (runtime as an app library, touch controls and their settings, haptics, back gesture, the GL renderer on OpenGL ES 3.2, runtime files installed from the APK); mod calls to return to the launcher and to change the display aspect while running; an aarch64 overlay-toolchain Python for Linux arm64 releases; saving and loading from the game's own menu; touch buttons straight into the pad with a minimum press, also in the low-latency re-sample) |
+| [`port/patches/psxrecomp`](port/patches/psxrecomp) | Forty-four framework changes this port uses that are not upstream (F3/F4 debug overlays and texture-pack tracking across save states; CRT simulation in the GL present path; a hook that lets the game build in its own launcher; a hook for the game's own in-game menu with live settings; the keyboard alongside the gamepad for Player 1; extra builds per disc release sharing one toolchain; a clean debug-server shutdown; the CRT simulation on blended frames; freezing the F4 inspector's picture to mark objects; semi-transparent draws keeping the original texture; NTSC timing for a PAL game as a mod option; the Android build (runtime as an app library, touch controls and their settings, haptics, back gesture, the GL renderer on OpenGL ES 3.2, runtime files installed from the APK); mod calls to return to the launcher and to change the display aspect while running; an aarch64 overlay-toolchain Python for Linux arm64 releases; saving and loading from the game's own menu; touch buttons straight into the pad with a minimum press, also in the low-latency re-sample; textured GL batches through a ring buffer; texture-pack views (a base pack with skipped and added layers) and live pack switches without a stall; ST images for semi-transparent sprites; side fills for 4:3 screens on wide displays (mirror, flat, tile, background); an Android performance hint; a hint image over the game's pause screen) |
 
 ## Getting started
 

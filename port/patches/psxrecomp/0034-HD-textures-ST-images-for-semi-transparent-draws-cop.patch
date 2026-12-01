@@ -1,0 +1,170 @@
+From 379437f22de183ed10ec9b3e122c836cd983a4e3 Mon Sep 17 00:00:00 2001
+From: obaidr1 <147771377+obaidr1@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 14:00:07 +0100
+Subject: [PATCH 34/44] HD textures: ST images for semi-transparent draws, copy
+ aliases
+
+Semi-transparent draws keep the original texture unless every matched part
+is an ST image (alpha 143 = blended texel, DuckStation convention); Beetle
+packs still never replace them.
+
+A VRAM->VRAM copy out of still-intact tracked texels now leaves an alias
+upload at the destination (same source, shifted), so games that scroll a
+texture by copying an unchanged master into the sampled page every frame
+keep the replacement (Hercules level 11's green foreground layers). Aliases
+are not saved in the tracking state; the next copy recreates them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/src/duckstation_texture_pack.cpp | 42 ++++++++++++++++++++----
+ runtime/src/gpu_hd_textures.cpp          | 21 ++++++++----
+ 2 files changed, 50 insertions(+), 13 deletions(-)
+
+diff --git a/runtime/src/duckstation_texture_pack.cpp b/runtime/src/duckstation_texture_pack.cpp
+index cab029e..7ea6156 100644
+--- a/runtime/src/duckstation_texture_pack.cpp
++++ b/runtime/src/duckstation_texture_pack.cpp
+@@ -164,7 +164,15 @@ struct Source {
+     bool used = false;
+     bool dump_dirty = false;
+ };
+-struct Upload { std::shared_ptr<Source> source; Rect active{}; unsigned splits = 0; };
++/* dx,dy: an alias made by a VRAM->VRAM copy out of still-intact tracked
++ * texels; its VRAM position is source->rect shifted by (dx,dy). Games that
++ * scroll a texture by copying an unchanged master into the sampled page every
++ * frame (Hercules level 11's green layers) keep their replacement this way. */
++struct Upload { std::shared_ptr<Source> source; Rect active{}; unsigned splits = 0; int dx = 0, dy = 0; };
++inline Rect placed(const Upload& u) {
++    const Rect s = u.source->rect;
++    return {unsigned(int(s.x) + u.dx), unsigned(int(s.y) + u.dy), s.w, s.h};
++}
+ struct PageSource { std::shared_ptr<Source> source; uint8_t depth = 0; uint16_t clut_x = 0, clut_y = 0; };
+ struct CopyUpdate { Rect original, active; unsigned splits; };
+ struct RectHash { Rect rect; uint64_t hash; const uint16_t* vram; };
+@@ -948,8 +956,13 @@ int duck_texture_pack_tracking_state_save(const DuckTexturePack* p, uint8_t** da
+     try {
+         std::vector<const Source*> order;
+         std::unordered_map<const Source*, uint32_t> index;
+-        for (const auto& upload : p->uploads)
++        /* Copy aliases are not saved: the copy that made them runs again. */
++        size_t saved = 0;
++        for (const auto& upload : p->uploads) {
++            if (upload.dx || upload.dy) continue;
++            ++saved;
+             if (index.emplace(upload.source.get(), uint32_t(order.size())).second) order.push_back(upload.source.get());
++        }
+         std::vector<uint8_t> out;
+         const auto u8 = [&](unsigned v) { out.push_back(uint8_t(v)); };
+         const auto u16 = [&](unsigned v) { u8(v & 0xFF); u8((v >> 8) & 0xFF); };
+@@ -960,8 +973,8 @@ int duck_texture_pack_tracking_state_save(const DuckTexturePack* p, uint8_t** da
+             rect(s->rect); u8(s->kind); u8(s->used);
+             for (uint16_t w : s->words) u16(w);
+         }
+-        u32(uint32_t(p->uploads.size()));
+-        for (const auto& upload : p->uploads) { u32(index[upload.source.get()]); rect(upload.active); u32(upload.splits); }
++        u32(uint32_t(saved));
++        for (const auto& upload : p->uploads) if (!upload.dx && !upload.dy) { u32(index[upload.source.get()]); rect(upload.active); u32(upload.splits); }
+         uint8_t* buffer = static_cast<uint8_t*>(std::malloc(out.size()));
+         if (!buffer) return 0;
+         std::memcpy(buffer, out.data(), out.size());
+@@ -1024,7 +1037,7 @@ int duck_texture_pack_explain(DuckTexturePack* p, const HdTextureDrawQuery* q, c
+         for (const auto& upload : p->uploads) {
+             if (!intersects(upload.active, wanted)) continue;
+             ++uploads;
+-            const Rect s = upload.source->rect;
++            const Rect s = placed(upload);
+             const auto found = p->uploads_by_hash[q->depth].find(upload.source->hash);
+             unsigned names = 0, sized = 0, placed = 0, palette = 0;
+             if (found != p->uploads_by_hash[q->depth].end()) for (const size_t index : found->second) {
+@@ -1107,7 +1120,7 @@ int duck_texture_pack_begin_copy(DuckTexturePack* p, uint16_t sx, uint16_t sy, u
+     if (!valid_rect({sx,sy,w,h}) || !valid_rect(destination)) { duck_texture_pack_invalidate(p,dx,dy,w,h); return 0; }
+     try {
+         if (p->config.convert_copies_to_writes) {
+-            for (const auto& upload : p->uploads) if (intersects(upload.active,destination)) {
++            for (const auto& upload : p->uploads) if (!upload.dx && !upload.dy && intersects(upload.active,destination)) {
+                 if (!finalize_source(*p,*upload.source)) return 0;
+                 if (contains(upload.active,destination))
+                     p->copy_updates.push_back({upload.source->rect,upload.active,upload.splits});
+@@ -1116,7 +1129,22 @@ int duck_texture_pack_begin_copy(DuckTexturePack* p, uint16_t sx, uint16_t sy, u
+                 return contains(upload.active,destination);
+             }),p->uploads.end());
+         }
++        const Rect from{sx,sy,w,h};
++        std::vector<Upload> aliases;
++        if (!(sx == dx && sy == dy) && !intersects(from,destination))
++            for (const auto& upload : p->uploads) {
++                const Rect cut = intersection(upload.active,from);
++                if (!cut.w || !cut.h || upload.splits >= p->config.max_vram_write_splits) continue;
++                const int ox = int(dx) - int(sx), oy = int(dy) - int(sy);
++                aliases.push_back({upload.source,{unsigned(int(cut.x)+ox),unsigned(int(cut.y)+oy),cut.w,cut.h},
++                                   upload.splits+1,upload.dx+ox,upload.dy+oy});
++            }
+         duck_texture_pack_invalidate(p,dx,dy,w,h);
++        for (auto& alias : aliases) {
++            if (p->uploads.size() >= kMaxUploads) break;
++            p->uploads.push_back(std::move(alias));
++        }
++        if (!aliases.empty()) { p->match_cache.clear(); ++p->revision; }
+         p->copy_destination = destination; p->copy_pending = true;
+         return 1;
+     } catch (...) { p->copy_updates.clear(); return 0; }
+@@ -1189,7 +1217,7 @@ int duck_texture_pack_match_parts(DuckTexturePack* p, const HdTextureDrawQuery*
+         for (const auto& upload : p->uploads) {
+             if (!intersects(upload.active,wanted)) continue;
+             upload.source->used = true;
+-            const Rect source = upload.source->rect;
++            const Rect source = placed(upload);
+             const auto found = p->uploads_by_hash[q->depth].find(upload.source->hash);
+             if (found == p->uploads_by_hash[q->depth].end()) continue;
+             for (const size_t index : found->second) {
+diff --git a/runtime/src/gpu_hd_textures.cpp b/runtime/src/gpu_hd_textures.cpp
+index a75ca34..61d8d0a 100644
+--- a/runtime/src/gpu_hd_textures.cpp
++++ b/runtime/src/gpu_hd_textures.cpp
+@@ -571,10 +571,14 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
+     if (!make_query(tp, cx, cy, limits, window, query)) return 0;
+     dump_query(query, semi);
+     if (!session->replacements) return 0;
+-    /* Semi-transparent draws always keep the original texture: replacement
+-     * PNGs lose the PlayStation's per-texel blending (light rays, glows and
+-     * flashes turned solid or vanished). */
+-    if (semi) return 0;
++    /* Semi-transparent draws keep the original texture unless the pack gives
++     * every part as an ST image (alpha 143 = a blended texel, 255 opaque, the
++     * DuckStation dump convention): an ordinary PNG loses the PlayStation's
++     * per-texel blending (light rays, glows and flashes turned solid or
++     * vanished), an ST one keeps it -- Hercules' sprites have ST twins, so
++     * ghosts and flames get HD and stay see-through. Beetle packs have no ST
++     * images. */
++    if (semi && session->beetle) return 0;
+     auto lease = std::unique_ptr<Lease>(new (std::nothrow) Lease);
+     if (!lease) return 0;
+     if (session->beetle) {
+@@ -597,6 +601,9 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
+         try {
+             std::array<DuckTextureMatch,kMaxParts> matches{}; size_t count = 0;
+             if (duck_texture_pack_match_parts(session->duck, &query, semi, matches.data(), matches.size(), &count) != HD_TEXTURE_LOOKUP_FOUND || !count) return 0;
++            if (semi)
++                for (size_t i = 0; i < count; ++i)
++                    if (!matches[i].key.semitransparent) return 0;   /* no ST image: keep the original */
+             ++session->diag.matched_draws;
+             const auto& match = matches[0];
+             if (count == 1 && match.clip_u <= query.u_first && match.clip_v <= query.v_first &&
+@@ -681,10 +688,12 @@ extern "C" int gpu_hd_textures_describe(uint16_t tp, uint16_t cx, uint16_t cy, c
+     std::array<DuckTextureMatch, 4> matches{};
+     size_t count = 0;
+     const int status = duck_texture_pack_match_parts(session->duck, &query, semi, matches.data(), matches.size(), &count);
+-    if (status == HD_TEXTURE_LOOKUP_FOUND && count && semi) {
++    bool all_st = true;
++    for (size_t i = 0; i < count; ++i) all_st &= matches[i].key.semitransparent != 0;
++    if (status == HD_TEXTURE_LOOKUP_FOUND && count && semi && !all_st) {
+         const char* path = matches[0].replacement_path ? matches[0].replacement_path : "?";
+         const char* rel = std::strstr(path, "/replacements/");
+-        std::snprintf(out, cap, "SD (semi-transparent: always the original)\npack has %s", rel ? rel + 14 : path);
++        std::snprintf(out, cap, "SD (semi-transparent without an ST image: the original)\npack has %s", rel ? rel + 14 : path);
+         return 1;
+     }
+     if (status == HD_TEXTURE_LOOKUP_FOUND && count) {
+-- 
+2.56.1
+

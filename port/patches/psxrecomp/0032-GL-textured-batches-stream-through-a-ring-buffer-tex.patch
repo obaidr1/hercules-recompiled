@@ -1,0 +1,224 @@
+From f1de148f1b92fccbbf6f468c5bd68f4e4b3ddf79 Mon Sep 17 00:00:00 2001
+From: obaidr1 <147771377+obaidr1@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 12:13:43 +0100
+Subject: [PATCH 32/44] GL: textured batches stream through a ring buffer;
+ texture pack: early exit for untouched writes
+
+The batch VBO was re-specified with glBufferData on every flush; on PowerVR
+that allocated device memory each time (~9 % of a frame in a level whose
+transparent layers break batches constantly). The batch now has its own
+VAO/VBO, appended with glBufferSubData and orphaned only when the 8 MB ring
+is full; draws start at the ring offset.
+
+duck_texture_pack_invalidate ran its allocations and list rebuilds for every
+draw; it now returns at once when the written rect touches no tracked
+upload, page, rect or match cache entry (~5 % with HD on).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/src/duckstation_texture_pack.cpp | 24 +++++++
+ runtime/src/gpu_gl_renderer.c            | 85 +++++++++++++++++-------
+ 2 files changed, 84 insertions(+), 25 deletions(-)
+
+diff --git a/runtime/src/duckstation_texture_pack.cpp b/runtime/src/duckstation_texture_pack.cpp
+index 8d0f96c..cab029e 100644
+--- a/runtime/src/duckstation_texture_pack.cpp
++++ b/runtime/src/duckstation_texture_pack.cpp
+@@ -831,6 +831,30 @@ void duck_texture_pack_invalidate(DuckTexturePack* p, uint16_t x, uint16_t y, ui
+     const unsigned w0 = std::min(unsigned(w), 1024 - px), h0 = std::min(unsigned(h), 512 - py);
+     const std::array<Rect, 4> regions{{{px,py,w0,h0},{0,py,unsigned(w)-w0,h0},
+                                     {px,0,w0,unsigned(h)-h0},{0,0,unsigned(w)-w0,unsigned(h)-h0}}};
++    /* Most writes (every draw into the frame buffer) touch nothing tracked:
++     * leave then, before the per-call allocations and list rebuilds below
++     * (~5 % of a frame on a phone in a level full of transparent layers). */
++    {
++        bool hit = false;
++        for (const auto& r : regions) {
++            if (!r.w || !r.h || hit) continue;
++            for (const auto& upload : p->uploads) if (intersects(upload.active, r)) { hit = true; break; }
++            if (!hit) for (const auto& page : p->pages) {
++                if (intersects(page.source->rect, r)) { hit = true; break; }
++                for (const auto& record : page.source->records)
++                    if (record.depth < 2 && intersects({record.clut_x,record.clut_y,record.palette_size,1}, r)) { hit = true; break; }
++                if (hit) break;
++            }
++            if (!hit) for (const auto& v : p->rect_cache) if (intersects(v.rect, r)) { hit = true; break; }
++            if (!hit) for (const auto& c : p->match_cache) {
++                const auto& q = c.query;
++                const Rect page{q.page_x,q.page_y,256 / expansion(q.depth),256};
++                const Rect clut{q.clut_x,q.clut_y,std::min(q.depth == 0 ? 16u : 256u,1024u-q.clut_x),1};
++                if (intersects(page, r) || (q.depth < 2 && intersects(clut, r))) { hit = true; break; }
++            }
++        }
++        if (!hit) return;
++    }
+     ++p->revision;
+     for (const auto& r : regions) if (r.w && r.h) {
+         std::vector<Upload> survivors; survivors.reserve(p->uploads.size());
+diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
+index a31f144..ddd2ac4 100644
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -301,6 +301,8 @@ static PFN_glDeleteBuffers     p_glDeleteBuffers;
+ static PFN_glDeleteVertexArrays p_glDeleteVertexArrays;
+ static PFN_glBindBuffer        p_glBindBuffer;
+ static PFN_glBufferData        p_glBufferData;
++typedef void (APIENTRY *PFN_glBufferSubData)(GLenum, GLintptr, GLsizeiptr, const void *);
++static PFN_glBufferSubData     p_glBufferSubData;
+ static PFN_glVertexAttribPointer p_glVertexAttribPointer;
+ static PFN_glEnableVertexAttribArray p_glEnableVertexAttribArray;
+ static PFN_glBindFragDataLocationIndexed p_glBindFragDataLocationIndexed;
+@@ -476,6 +478,7 @@ static int load_modern_gl(void) {
+     LOAD(p_glActiveTexture, "glActiveTexture");  LOAD(p_glGenBuffers, "glGenBuffers");
+     LOAD(p_glDeleteBuffers, "glDeleteBuffers"); LOAD(p_glDeleteVertexArrays, "glDeleteVertexArrays");
+     LOAD(p_glBindBuffer, "glBindBuffer");        LOAD(p_glBufferData, "glBufferData");
++    LOAD(p_glBufferSubData, "glBufferSubData");
+     LOAD(p_glVertexAttribPointer, "glVertexAttribPointer");
+     LOAD(p_glEnableVertexAttribArray, "glEnableVertexAttribArray");
+ #if defined(PSXGL_ES)
+@@ -884,6 +887,15 @@ static int           s_scratch_w = 0, s_scratch_h = 0;
+ /* Programs. */
+ static GLuint s_geo_prog = 0, s_geo_vao = 0, s_geo_vbo = 0;
+ static GLuint s_tex_prog = 0, s_tex_vao = 0, s_tex_vbo = 0;
++/* The textured batch's own stream buffer: a ring written with
++ * glBufferSubData and orphaned only when full. glBufferData per batch made
++ * the PowerVR driver allocate device memory for every flush (~9 % of a frame
++ * in Hercules' level 11, whose transparent layers break batches constantly). */
++static GLuint s_tb_vao = 0, s_tb_vbo = 0;
++static size_t s_tb_ring_off = 0, s_tb_ring_cap = 0;
++#define TB_RING_BYTES (8u << 20)
++/* First vertex of the next tex_draw_passes_ex draws (the ring offset). */
++static int s_draw_first = 0;
+ /* Textured vertex: pos(2) uv(2) col(4) tpage(2) clut(2) depth(1) raw(1) limits(4)
+  * semi(1) q(1) twin(1)
+  * — per-prim texture state in flat attributes so prims batch (see flush_tex_batch).
+@@ -3889,12 +3901,12 @@ static void tex_draw_passes_ex(int nverts, int semi, int tb_mask, int check,
+         glDisable(GL_BLEND);
+         mask_stencil_ex(tb_mask, check);
+         p_glUniform1i(s_uSemipass, 0);                 /* all texels, one ordered colour pass */
+-        glDrawArrays(GL_TRIANGLES, 0, nverts);
++        glDrawArrays(GL_TRIANGLES, s_draw_first, nverts);
+         if (check) {
+             glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);  /* stencil-only fixup */
+             mask_stencil_ex(1, check);
+             p_glUniform1i(s_uSemipass, 2);             /* STP=1 texels set the mask bit */
+-            glDrawArrays(GL_TRIANGLES, 0, nverts);
++            glDrawArrays(GL_TRIANGLES, s_draw_first, nverts);
+             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         } else if (!tb_mask) {
+             /* Alpha is already exact; defer its duplicate stencil encoding
+@@ -3911,17 +3923,17 @@ static void tex_draw_passes_ex(int nverts, int semi, int tb_mask, int check,
+         p_glBlendFuncSeparate(GL_ONE, PSXGL_SRC1_ALPHA, GL_ONE, GL_ZERO);
+         if (tb_mask) mask_stencil_ex(1, check); else glDisable(GL_STENCIL_TEST);
+         p_glUniform1i(s_uSemipass, 0);
+-        glDrawArrays(GL_TRIANGLES, 0, nverts);
++        glDrawArrays(GL_TRIANGLES, s_draw_first, nverts);
+         if (!tb_mask && track_stencil) s_stencil_valid = 0;
+     } else {
+         glDisable(GL_BLEND);                           /* Pass 1: STP=0 texels (opaque) */
+         mask_stencil_ex(tb_mask, check);
+         p_glUniform1i(s_uSemipass, 1);
+-        glDrawArrays(GL_TRIANGLES, 0, nverts);
++        glDrawArrays(GL_TRIANGLES, s_draw_first, nverts);
+         apply_psx_blend(semi);                         /* Pass 2: STP=1 texels (blended) */
+         mask_stencil_ex(1, check);
+         p_glUniform1i(s_uSemipass, 2);
+-        glDrawArrays(GL_TRIANGLES, 0, nverts);
++        glDrawArrays(GL_TRIANGLES, s_draw_first, nverts);
+     }
+ }
+ static void tex_batch_draw_passes(int nverts, int semi) {
+@@ -4291,9 +4303,21 @@ static void flush_tex_batch_impl(void) {
+     bind_textured_resources(s_tb_bank_tex ? s_tb_bank_tex : s_raw_tex,
+         s_tb_bank_tex && !s_tb_bank_live_clut ? s_tb_bank_tex : s_raw_tex, s_tb_hd_tex);
+     p_glUniform1i(s_uMaskset, s_tb_mask);
+-    p_glBindVertexArray(s_tex_vao);
+-    p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_tex_vbo);
+-    p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)(nverts * TEXV * sizeof(float)), s_tb, PSXGL_STREAM_DRAW);
++    p_glBindVertexArray(s_tb_vao);
++    p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_tb_vbo);
++    {   /* append to the ring; orphan it (fresh storage) only when full */
++        const size_t stride = TEXV * sizeof(float), bytes = (size_t)nverts * stride;
++        size_t off = (s_tb_ring_off + stride - 1) / stride * stride;
++        if (!p_glBufferSubData || off + bytes > s_tb_ring_cap) {
++            s_tb_ring_cap = bytes > TB_RING_BYTES ? bytes : TB_RING_BYTES;
++            p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)s_tb_ring_cap, NULL, PSXGL_STREAM_DRAW);
++            off = 0;
++        }
++        if (p_glBufferSubData) p_glBufferSubData(PSXGL_ARRAY_BUFFER, (GLintptr)off, (GLsizeiptr)bytes, s_tb);
++        else p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)bytes, s_tb, PSXGL_STREAM_DRAW);
++        s_tb_ring_off = off + bytes;
++        s_draw_first = (int)(off / stride);
++    }
+ 
+     depth_apply_ex(dmode, 1);
+     tex_batch_draw_passes(nverts, semi);
+@@ -4331,6 +4355,7 @@ static void flush_tex_batch_impl(void) {
+         wide_target_end(s_tex_uXoff, s_tex_uXhalf);
+         gl_perf_mirror_end();
+     }
++    s_draw_first = 0;
+     hr_end();
+     if (--s_cw_flush_depth == 0) s_cw_flush_ms += cw_ms() - cw_t0;
+ }
+@@ -6106,6 +6131,26 @@ static int alloc_hr_targets(int S) {
+     return ok;
+ }
+ 
++/* The textured vertex layout (TEXV floats) on the bound VAO + ARRAY_BUFFER. */
++static void tex_vertex_layout(void) {
++
++        GLsizei st = TEXV * sizeof(float);
++        p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, st, (void*)0);                  p_glEnableVertexAttribArray(0); /* pos    */
++        p_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, st, (void*)(2*sizeof(float)));  p_glEnableVertexAttribArray(1); /* uv     */
++        p_glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, st, (void*)(4*sizeof(float)));  p_glEnableVertexAttribArray(2); /* col    */
++        p_glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, st, (void*)(8*sizeof(float)));  p_glEnableVertexAttribArray(3); /* tpage  */
++        p_glVertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, st, (void*)(10*sizeof(float))); p_glEnableVertexAttribArray(4); /* clut   */
++        p_glVertexAttribPointer(5, 1, GL_FLOAT, GL_FALSE, st, (void*)(12*sizeof(float))); p_glEnableVertexAttribArray(5); /* depth  */
++        p_glVertexAttribPointer(6, 1, GL_FLOAT, GL_FALSE, st, (void*)(13*sizeof(float))); p_glEnableVertexAttribArray(6); /* raw    */
++        p_glVertexAttribPointer(7, 4, GL_FLOAT, GL_FALSE, st, (void*)(14*sizeof(float))); p_glEnableVertexAttribArray(7); /* limits */
++        p_glVertexAttribPointer(8, 1, GL_FLOAT, GL_FALSE, st, (void*)(18*sizeof(float))); p_glEnableVertexAttribArray(8); /* semi   */
++        p_glVertexAttribPointer(9, 1, GL_FLOAT, GL_FALSE, st, (void*)(19*sizeof(float))); p_glEnableVertexAttribArray(9); /* q      */
++        p_glVertexAttribPointer(10, 1, GL_FLOAT, GL_FALSE, st, (void*)(20*sizeof(float))); p_glEnableVertexAttribArray(10); /* twin */
++        p_glVertexAttribPointer(11, 4, GL_FLOAT, GL_FALSE, st, (void*)(21*sizeof(float))); p_glEnableVertexAttribArray(11); /* HD source */
++        p_glVertexAttribPointer(12, 1, GL_FLOAT, GL_FALSE, st, (void*)(25*sizeof(float))); p_glEnableVertexAttribArray(12); /* HD alpha mode */
++        p_glVertexAttribPointer(13, 1, GL_FLOAT, GL_FALSE, st, (void*)(26*sizeof(float))); p_glEnableVertexAttribArray(13); /* filter */
++}
++
+ static int init_gpu_raster(void) {
+     /* Effective scale: the request, clamped to what the driver can allocate
+      * for the full-VRAM surface and to the memory budget. Logged whenever it
+@@ -6326,23 +6371,13 @@ static int init_gpu_raster(void) {
+     p_glBindVertexArray(s_tex_vao);
+     p_glGenBuffers(1, &s_tex_vbo);
+     p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_tex_vbo);
+-    {
+-        GLsizei st = TEXV * sizeof(float);
+-        p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, st, (void*)0);                  p_glEnableVertexAttribArray(0); /* pos    */
+-        p_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, st, (void*)(2*sizeof(float)));  p_glEnableVertexAttribArray(1); /* uv     */
+-        p_glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, st, (void*)(4*sizeof(float)));  p_glEnableVertexAttribArray(2); /* col    */
+-        p_glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, st, (void*)(8*sizeof(float)));  p_glEnableVertexAttribArray(3); /* tpage  */
+-        p_glVertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, st, (void*)(10*sizeof(float))); p_glEnableVertexAttribArray(4); /* clut   */
+-        p_glVertexAttribPointer(5, 1, GL_FLOAT, GL_FALSE, st, (void*)(12*sizeof(float))); p_glEnableVertexAttribArray(5); /* depth  */
+-        p_glVertexAttribPointer(6, 1, GL_FLOAT, GL_FALSE, st, (void*)(13*sizeof(float))); p_glEnableVertexAttribArray(6); /* raw    */
+-        p_glVertexAttribPointer(7, 4, GL_FLOAT, GL_FALSE, st, (void*)(14*sizeof(float))); p_glEnableVertexAttribArray(7); /* limits */
+-        p_glVertexAttribPointer(8, 1, GL_FLOAT, GL_FALSE, st, (void*)(18*sizeof(float))); p_glEnableVertexAttribArray(8); /* semi   */
+-        p_glVertexAttribPointer(9, 1, GL_FLOAT, GL_FALSE, st, (void*)(19*sizeof(float))); p_glEnableVertexAttribArray(9); /* q      */
+-        p_glVertexAttribPointer(10, 1, GL_FLOAT, GL_FALSE, st, (void*)(20*sizeof(float))); p_glEnableVertexAttribArray(10); /* twin */
+-        p_glVertexAttribPointer(11, 4, GL_FLOAT, GL_FALSE, st, (void*)(21*sizeof(float))); p_glEnableVertexAttribArray(11); /* HD source */
+-        p_glVertexAttribPointer(12, 1, GL_FLOAT, GL_FALSE, st, (void*)(25*sizeof(float))); p_glEnableVertexAttribArray(12); /* HD alpha mode */
+-        p_glVertexAttribPointer(13, 1, GL_FLOAT, GL_FALSE, st, (void*)(26*sizeof(float))); p_glEnableVertexAttribArray(13); /* filter */
+-    }
++    tex_vertex_layout();
++    p_glGenVertexArrays(1, &s_tb_vao);           /* the batch ring: same layout */
++    p_glBindVertexArray(s_tb_vao);
++    p_glGenBuffers(1, &s_tb_vbo);
++    p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_tb_vbo);
++    tex_vertex_layout();
++    s_tb_ring_off = s_tb_ring_cap = 0;
+ 
+     p_glGenVertexArrays(1, &s_blit_vao);
+     p_glBindVertexArray(s_blit_vao);
+-- 
+2.56.1
+
