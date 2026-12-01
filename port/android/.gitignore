@@ -9,3 +9,5 @@
 /app/libs/
 /app/src/main/res/values/colors.xml
 /app/src/main/assets/runtime/
+# the app icon (game art): tracked only in the private tree
+/app/src/main/res/mipmap-*/*.png

@@ -45,6 +45,13 @@ echo "runtime files: $(wc -l < "$R/files.txt"), stamp $(cat "$R/stamp.txt")"
 T="$SDL3_SRC/android-project"
 cp -r "$T/gradle" "$T/gradlew" android/
 cp "$T/app/src/main/res/values/colors.xml" android/app/src/main/res/values/
+# App icon: the mipmap PNGs are the game's Hercules sprite and stay out of the
+# public repo; without them the build uses SDL's placeholder icon.
+for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+  r="android/app/src/main/res/mipmap-$d"
+  [ -f "$r/ic_launcher.png" ] || { mkdir -p "$r"; cp "$T/app/src/main/res/mipmap-$d/ic_launcher.png" "$r/"; }
+  [ -f "$r/ic_launcher_foreground.png" ] || cp "$r/ic_launcher.png" "$r/ic_launcher_foreground.png"
+done
 echo "sdk.dir=$ANDROID_HOME" > android/local.properties
 (cd android && ./gradlew --no-daemon -q ${HERC_GRADLE_ARGS:-} assembleDebug $( [ -n "${HERC_KEYSTORE:-}" ] && echo assembleRelease ))
 ls -la android/app/build/outputs/apk/*/*.apk
