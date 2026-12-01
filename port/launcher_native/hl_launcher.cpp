@@ -3530,8 +3530,41 @@ void hook_touch(float x, float y, int phase) {
     m.dirty = true;
 }
 
+// Phones have no Esc: while the game's own pause screen (UNTERBROCHEN) is
+// up, a line under it says how to reach this menu. The pause byte is the
+// German release's (0 while playing, the pause menu's state while paused;
+// checked in levels 3 and 8), so only that build shows it.
+#if defined(__ANDROID__)
+extern "C" uint8_t psx_mod_read_byte(uint32_t address);
+struct Hint { Canvas cv; int ww = 0, wh = 0; std::string text; bool on = false; } g_hint;
+int hook_hint_image(const uint32_t** px, int* w, int* h) {
+    if (std::strcmp(OWN_ID, "SCES-00893") != 0 || psx_mod_read_byte(0x8003600Fu) == 0) return 0;
+    if (!load()) return 0;
+    int ww = 0, wh = 0;
+    psx_host_window_size(&ww, &wh);
+    const std::string hint = T("touch.pause_hint");
+    if (!g_hint.on || ww != g_hint.ww || wh != g_hint.wh || hint != g_hint.text) {
+        std::swap(m.cv, g_hint.cv);                  // text() draws into m.cv
+        m.cv.resize(ww > 0 ? ww : 1280, wh > 0 ? wh : 960);
+        text(hint, W / 2.0f, 206, "orange", "center", std::min(0.6f, 296.0f / std::max(1.0f, text_width(hint, 1.0f))));
+        std::swap(m.cv, g_hint.cv);
+        g_hint.ww = ww; g_hint.wh = wh; g_hint.text = hint; g_hint.on = true;
+    }
+    *px = g_hint.cv.px.data();
+    *w = g_hint.cv.w;
+    *h = g_hint.cv.h;
+    return 1;
+}
+#endif
+
 const PsxGameMenuHooks kHooks = {hook_open, hook_is_open, hook_key, hook_tick, hook_image, hook_touch,
-                                 hook_leave_game};
+                                 hook_leave_game,
+#if defined(__ANDROID__)
+                                 hook_hint_image
+#else
+                                 nullptr
+#endif
+};
 
 }  // namespace ingame
 
