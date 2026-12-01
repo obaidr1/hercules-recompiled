@@ -767,7 +767,13 @@ void write_mod_state(const Ctx& c, const fs::path& chosen, bool new_game) {
     feature("hercules.skip-intro", "skip-intro", c.store.b("skip_intro"));
     feature("hercules.skip-intro", "skip-memcard", c.store.b("skip_memcard"));
     feature("hercules.skip-intro", "skip-fmv", c.store.b("auto_skip_fmv"));   // the runtime leaves it to a mod
+#if defined(__ANDROID__)
+    // Phones: always the PAL 25 game steps/s (a sixth less CPU per second than
+    // NTSC speed; a phone's prime core is often thermally capped). No menu row.
+    feature("hercules.ntsc-speed", "ntsc-speed", false);
+#else
     feature("hercules.ntsc-speed", "ntsc-speed", c.store.b("ntsc_speed"));    // 30 game steps/s like the US release
+#endif
     feature("hercules.skip-intro", "direct-start", new_game);
     t += "\n[feature.values]\nlevel = " + toml_str(level == "off" || level == "0" ? "1" : level) + "\n";
     feature("hercules.skip-intro", "launcher-return", true);     // game over: back to the launcher
@@ -1662,7 +1668,10 @@ std::vector<std::pair<std::string, std::vector<Row>>> all_pages() {
     for (const auto& l : kLangs) langs.push_back({l.code, std::string("=") + l.name});
     return {
         {"general", {{"language", langs}, {"skip_intro", {{"false", "show"}, {"true", "skip"}}},
-                     {"ntsc_speed", {{"false", "=50 FPS"}, {"true", "=60 FPS"}}}, {"updates", kOnOff},
+#if !defined(__ANDROID__)
+                     {"ntsc_speed", {{"false", "=50 FPS"}, {"true", "=60 FPS"}}},
+#endif
+                     {"updates", kOnOff},
                      {"share_events", {{"no", "off"}, {"yes", "on"}}}}},
         {"video", {{"internal_resolution", {{"native", "native"}, {"720p", "=720P"}, {"1080p", "=1080P"},
                                             {"1440p", "=1440P"}, {"4k", "=4K"}}},
