@@ -345,8 +345,13 @@ fs::path hd_data(const Ctx& c) {
 }
 bool hd_pack_ready(const Ctx& c) { return pack_complete(pack_base(c)); }
 // The CARTOON sprites are settled once the downloader wrote cartoon-release.json
-// into the pack (installed, or {"none": true} when the release has none for this disc).
-bool cartoon_settled(const Ctx& c) { return fs::exists(pack_base(c) / "cartoon-release.json"); }
+// into the pack with the installed archive's hash. {"none": true} (the release
+// had none for this disc, 0.5.9 before the other languages were uploaded) is
+// checked again at the next start.
+bool cartoon_settled(const Ctx& c) {
+    const fs::path m = pack_base(c) / "cartoon-release.json";
+    return fs::exists(m) && read_text(m).find("\"none\"") == std::string::npos;
+}
 fs::path hd_python(const Ctx& c) {
 #ifdef _WIN32
     return c.exe_dir / "overlay_toolchain" / "python" / "pythonw.exe";     // no console window
@@ -1921,6 +1926,9 @@ void App::play(int slot) {
     // the chosen language's release: its disc first (ask for it), then its build
     if (ctx.disc.empty() && !ask_disc()) return;
     if (ctx.exe.empty()) { show_message(T("disc.no_build", {{"lang", lang_name()}})); return; }
+#if defined(__ANDROID__)
+    if (ctx.id != OWN_ID) { show_message(T("disc.no_build", {{"lang", lang_name()}})); return; }   // its library did not load
+#endif
     const fs::path pack = pack_for(ctx);
     write_settings(ctx);
     write_mod_state(ctx, pack, slot < 0);
@@ -1941,6 +1949,9 @@ void App::play(int slot) {
     SDL_setenv_unsafe("PSX_TOUCH_SIZE", ctx.store.get("touch_size").c_str(), 1);
     SDL_setenv_unsafe("PSX_TOUCH_ALPHA", ctx.store.get("touch_alpha").c_str(), 1);
     SDL_setenv_unsafe("PSX_TOUCH_POS", ctx.store.get("touch_pos").c_str(), 1);
+    // the release's own folder (lang/<id>/ for the other languages): game.toml,
+    // mods/state.toml, settings and saves are looked up there, as on a PC
+    if (ctx.game_dir != ctx.exe_dir) { std::error_code ec; fs::current_path(ctx.game_dir, ec); }
     launch_here = true;
     quit = true;
     return;
@@ -2022,10 +2033,16 @@ bool App::load_disc_art() {
 }
 
 // The language picks the release: its build, disc, HD pack and saves.
+#if defined(__ANDROID__)
+bool android_use_lib(const Ctx& c, const std::string& id);
+#endif
 void App::switch_release() {
     const std::string id = release_for_ui();
     if (id == ctx.id) return;
     hd_stop();
+#if defined(__ANDROID__)
+    if (android_use_lib(ctx, id)) return;
+#endif
     use_release(ctx, id);
     hd = hd_read(ctx);
     hd_gave_up = false;
@@ -2744,6 +2761,24 @@ void remember_disc(const Ctx& c, const fs::path& p, const std::string& id) {
     write_atomic(disc_cfg(c, id), (ec || rel.empty() ? p : rel).generic_u8string() + "\n");
 }
 
+#if defined(__ANDROID__)
+void android_restart_to_launcher();
+// The release id runs from another library: name it for HerculesActivity.
+// getLibraries() and start the app anew. False when that was already asked
+// (the library did not take over: no loop).
+bool android_use_lib(const Ctx& c, const std::string& id) {
+    if (id == OWN_ID) {                 // this library: keep the file in step
+        if (trim(read_text(c.exe_dir / "android_release.txt")) != id) write_atomic(c.exe_dir / "android_release.txt", id + "\n");
+        return false;
+    }
+    if (trim(read_text(c.exe_dir / "android_release.txt")) == id && fs::exists(c.exe_dir / ".android_release_tried")) return false;
+    write_atomic(c.exe_dir / "android_release.txt", id + "\n");
+    write_atomic(c.exe_dir / ".android_release_tried", id + "\n");
+    android_restart_to_launcher();
+    return true;
+}
+#endif
+
 // Point the context at release id: its build (here, or lang/<id>/), its
 // game.toml and its disc.
 void use_release(Ctx& c, const std::string& id) {
@@ -2752,9 +2787,10 @@ void use_release(Ctx& c, const std::string& id) {
     c.game_dir = id == OWN_ID && !fs::exists(sub / "game.toml") ? c.exe_dir : sub;
     c.exe.clear();
 #if defined(__ANDROID__)
-    // No executables on Android: the game is this process (libmain.so), and
-    // this APK holds the one release it was built for.
-    if (id == OWN_ID) c.exe = c.exe_dir / "libmain.so";
+    // No executables on Android: each release is a library of the APK
+    // (libmain.so = German, libmain_<id>.so); the app loads the one named in
+    // android_release.txt, so another release means a restart (android_use_lib).
+    c.exe = c.exe_dir / (id == "SCES-00893" ? std::string("libmain.so") : "libmain_" + id + ".so");
 #else
     for (const char* n : {"Hercules_Recompiled.exe", "Hercules_Recompiled"})
         if (fs::exists(c.game_dir / n)) { c.exe = c.game_dir / n; break; }
@@ -2893,6 +2929,14 @@ int launcher_main(int argc, char** argv) {
     }
     c.store.path = c.exe_dir / "launcher.ini";
     c.store.load();
+#if defined(__ANDROID__)
+    {
+        std::error_code ec;
+        const std::string want = app.release_for_ui();
+        if (want == OWN_ID) fs::remove(c.exe_dir / ".android_release_tried", ec);   // the library took over
+        if (android_use_lib(c, want)) return 0;
+    }
+#endif
     use_release(c, app.release_for_ui());
     if (c.exe.empty() && c.id == OWN_ID) c.exe = c.launcher_exe;
 
@@ -3549,12 +3593,14 @@ void hook_touch(float x, float y, int phase) {
 // up, a line under it says how to reach this menu. The pause byte is the
 // German release's D_8003504C (0 while playing, 2/3 while paused; checked
 // with movement and fights in levels 3, 6 and 8 -- 0x8003600F, used first,
-// also turned 1 while playing), so only that build shows it.
+// also turned 1 while playing). The main EXE's data sits at the same
+// addresses in all five releases (hercules_addrs.h: level 0x80035048, exit
+// code 0x8003504B, lives 0x80035054), so every build uses it.
 #if defined(__ANDROID__)
 extern "C" uint8_t psx_mod_read_byte(uint32_t address);
 struct Hint { Canvas cv; int ww = 0, wh = 0; std::string text; bool on = false; } g_hint;
 int hook_hint_image(const uint32_t** px, int* w, int* h) {
-    if (std::strcmp(OWN_ID, "SCES-00893") != 0 || psx_mod_read_byte(0x8003504Cu) == 0) return 0;
+    if (psx_mod_read_byte(0x8003504Cu) == 0) return 0;
     if (!load()) return 0;
     int ww = 0, wh = 0;
     psx_host_window_size(&ww, &wh);

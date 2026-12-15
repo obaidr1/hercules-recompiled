@@ -102,3 +102,11 @@ target_include_directories(psx-runtime PRIVATE "${HERC_ROOT}/launcher_native")
 target_compile_definitions(psx-runtime PRIVATE PSX_HOST_OSD_VISUAL=1)
 # the launcher picks the build for the player's disc release (launcher_native/hl_launcher.cpp)
 target_compile_definitions(psx-runtime PRIVATE HERCULES_GAME_ID="${HERCULES_VERSION}")
+# Android: one APK holds every release as its own library; the German one is
+# libmain.so with its files in the app's files folder, the others install
+# theirs from assets/runtime-<id>/ into lang/<id>/ (as lang/<id>/ on a PC).
+if(ANDROID AND NOT HERCULES_VERSION STREQUAL "SCES-00893")
+    target_compile_definitions(psx-runtime PRIVATE
+        PSX_ANDROID_RUNTIME_ASSETS="runtime-${HERCULES_VERSION}"
+        PSX_ANDROID_RUNTIME_DEST="lang/${HERCULES_VERSION}/")
+endif()

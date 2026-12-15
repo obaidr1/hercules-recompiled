@@ -15,11 +15,20 @@ import java.nio.charset.StandardCharsets;
 
 import org.libsdl.app.SDLActivity;
 
-/* SDL3 is linked statically into libmain.so (the game runtime), so only that
- * one library is loaded. */
+/* SDL3 is linked statically into each game library, so only one is loaded:
+ * libmain.so (the German release) or libmain_<id>.so for another PAL release,
+ * as the launcher wrote into files/android_release.txt when the language
+ * changed (it then restarts the app). */
 public class HerculesActivity extends SDLActivity {
     @Override
     protected String[] getLibraries() {
+        String id = "";
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(
+                new java.io.File(getFilesDir(), "android_release.txt")))) {
+            String line = r.readLine();
+            if (line != null) id = line.trim();
+        } catch (java.io.IOException ignored) { }
+        if (id.matches("SCES-0089[1245]")) return new String[] { "main_" + id };
         return new String[] { "main" };
     }
 
