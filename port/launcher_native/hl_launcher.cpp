@@ -498,8 +498,10 @@ std::string random_install_id() {
     return s;
 }
 
-// Runs on its own thread: everything it needs is passed by value.
-void events_upload(fs::path dir, std::string install, fs::path py) {
+// One folder's log: the game writes it into its working folder, which is
+// lang/<id>/ for the other releases (exe = the launcher's folder: version,
+// sender script).
+void events_upload_dir(const fs::path& dir, const fs::path& exe, const std::string& install, const fs::path& py) {
     const fs::path live = dir / "hercules_events.jsonl", moving = dir / "hercules_events.moving.jsonl",
                    pend = dir / "hercules_events.sending.jsonl";
     std::error_code ec;
@@ -523,7 +525,7 @@ void events_upload(fs::path dir, std::string install, fs::path py) {
     }
     if (lines.empty()) { fs::remove(pend, ec); return; }
     std::string version = "unknown";
-    { std::ifstream f(dir / "psx_game_version.txt"); std::string v; if (std::getline(f, v) && !v.empty()) version = v; }
+    { std::ifstream f(exe / "psx_game_version.txt"); std::string v; if (std::getline(f, v) && !v.empty()) version = v; }
     while (!version.empty() && (version.back() == '\r' || version.back() == ' ')) version.pop_back();
 #if defined(__ANDROID__)
     const char* platform = "android";
@@ -545,13 +547,23 @@ void events_upload(fs::path dir, std::string install, fs::path py) {
         }
         if (!n) { ++i; continue; }                  // one line alone too big: drop it
         body += "]}";
-        const int code = events_post(body, py, dir);
+        const int code = events_post(body, py, exe);
         if (code == 200 || code == 400 || code == 413) i += n;   // sent, or refused for good
         else break;                                              // offline, rate limit: later
     }
     if (i >= lines.size()) { fs::remove(pend, ec); return; }
     std::ofstream out(pend, std::ios::binary | std::ios::trunc);
     for (; i < lines.size(); ++i) out << lines[i] << '\n';
+}
+
+// Runs on its own thread: everything it needs is passed by value. The main
+// folder, then every lang/<id>/ (until 0.5.9 only the main folder was sent,
+// so the other releases' logs waited there).
+void events_upload(fs::path dir, std::string install, fs::path py) {
+    events_upload_dir(dir, dir, install, py);
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(dir / "lang", ec))
+        if (e.is_directory(ec)) events_upload_dir(e.path(), dir, install, py);
 }
 
 // A JSON string or literal by key (one level; enough for the updater's files).
