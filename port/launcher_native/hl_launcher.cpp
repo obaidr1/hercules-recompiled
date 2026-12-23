@@ -2723,13 +2723,41 @@ std::string disc_release(const fs::path& p) {
 
 // Not one of the PAL releases: say so when it is the US one (SLUS-01029),
 // which the port does not support, instead of "not a Hercules disc".
+// Packed archives and PSP/ECM images get their own message: players pick
+// what a download gave them (issue #20, "THIS IS NOT A HERCULES PAL DISC.").
 std::string disc_none_message(App& a, const fs::path& p) {
+    {
+        unsigned char m[8] = {};
+        if (std::FILE* f = std::fopen(p.u8string().c_str(), "rb")) { (void)std::fread(m, 1, sizeof m, f); std::fclose(f); }
+        std::string ext = p.extension().u8string();
+        for (char& ch : ext) ch = char(std::toupper((unsigned char)ch));
+        if (!std::memcmp(m, "PK\x03\x04", 4) || !std::memcmp(m, "7z\xBC\xAF\x27\x1C", 6) || !std::memcmp(m, "Rar!", 4) ||
+            ext == ".ZIP" || ext == ".7Z" || ext == ".RAR")
+            return a.T("disc.archive");
+        if (!std::memcmp(m, "\0PBP", 4) || !std::memcmp(m, "ECM", 3) || ext == ".PBP" || ext == ".ECM" || ext == ".M3U")
+            return a.T("disc.format", {{"fmt", ext.empty() ? std::string("?") : ext.substr(1)}});
+    }
     Disc d;
     std::string err;
     std::vector<uint8_t> cnf;
-    if (d.open(p, &err) && d.read("SYSTEM.CNF", cnf) &&
-        std::string(cnf.begin(), cnf.end()).find("SLUS_010.29") != std::string::npos)
-        return a.T("disc.ntsc");
+    if (d.open(p, &err) && d.read("SYSTEM.CNF", cnf)) {
+        const std::string t(cnf.begin(), cnf.end());
+        if (t.find("SLUS_010.29") != std::string::npos) return a.T("disc.ntsc");
+        // another PlayStation disc or release (e.g. the Danish one, issue #16): name what it boots
+        const size_t b = t.find("cdrom:");
+        if (b != std::string::npos) {
+            size_t s0 = t.find_first_not_of("\\/", b + 6), e = t.find_first_of(";\r\n", s0);
+            if (s0 != std::string::npos) {
+                std::string boot = t.substr(s0, e == std::string::npos ? std::string::npos : e - s0);
+                for (char& ch : boot) if (ch == '_') ch = '-'; else if (ch == '.') ch = 0;
+                boot.erase(std::remove(boot.begin(), boot.end(), char(0)), boot.end());
+                if (!boot.empty() && boot.size() < 20) {
+                    std::fprintf(stderr, "launcher: %s boots %s\n", p.u8string().c_str(), boot.c_str());
+                    return a.T("disc.other", {{"boot", boot}});
+                }
+            }
+        }
+    }
     std::fprintf(stderr, "launcher: %s: %s\n", p.u8string().c_str(), err.empty() ? "no PAL Hercules boot file" : err.c_str());
     return a.T("disc.none");
 }
@@ -2915,6 +2943,24 @@ std::string system_language() {
 
 int launcher_main(int argc, char** argv) {
     (void)argc;
+    // PSX_DISC_PROBE=<image>: print which release the launcher sees on it
+    // (or why none) and quit -- for bug reports about rejected discs.
+    if (const char* probe = SDL_getenv("PSX_DISC_PROBE"); probe && *probe) {
+        Disc d;
+        std::string err;
+        std::vector<uint8_t> cnf;
+        const bool ok = d.open(fs::u8path(probe), &err);
+        if (ok) d.read("SYSTEM.CNF", cnf);
+        std::printf("disc probe: %s\n  open: %s%s\n  SYSTEM.CNF: %s\n  release: %s\n", probe,
+                    ok ? "ok" : "failed: ", err.c_str(),
+                    cnf.empty() ? "(none)" : std::string(cnf.begin(), cnf.end()).c_str(),
+                    disc_release(fs::u8path(probe)).c_str());
+        if (disc_release(fs::u8path(probe)).empty()) {
+            App a;
+            std::printf("  message: %s\n", disc_none_message(a, fs::u8path(probe)).c_str());
+        }
+        return 0;
+    }
     App app;
     Ctx& c = app.ctx;
     const char* base = SDL_GetBasePath();
