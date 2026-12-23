@@ -1,0 +1,155 @@
+From 95c541a509f47a41a5a4303fe22b5db241042e34 Mon Sep 17 00:00:00 2001
+From: obaidr1 <147771377+obaidr1@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:38:51 +0100
+Subject: [PATCH] HD textures: keep the pack's file list in <root>/.scan-cache
+
+A full scan stats every file; on Windows (MinGW's directory iterator has no
+file type) that is one call per file, over 250,000 for an HD pack: 21 s per
+game start measured under Wine, more with a cold disk cache and Defender.
+The cache holds the sorted list with each folder's modification time and is
+used while all folders, config.yaml and the scan list are unchanged: 1.7 s.
+PSX_SCAN_TIMING prints the phases.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/src/duckstation_texture_pack.cpp | 88 ++++++++++++++++++++++++
+ 1 file changed, 88 insertions(+)
+
+diff --git a/runtime/src/duckstation_texture_pack.cpp b/runtime/src/duckstation_texture_pack.cpp
+index e164fed..b69a84f 100644
+--- a/runtime/src/duckstation_texture_pack.cpp
++++ b/runtime/src/duckstation_texture_pack.cpp
+@@ -17,6 +17,7 @@
+ #include <deque>
+ #include <filesystem>
+ #include <fstream>
++#include <map>
+ #include <memory>
+ #include <mutex>
+ #include <stdexcept>
+@@ -853,7 +854,57 @@ int duck_texture_pack_create(const char* root, DuckTexturePack** out, char* erro
+                 scans.push_back({p->replacements, {}});
+             }
+         }
++        // The file list of the last full scan is kept in <root>/.scan-cache,
++        // valid while every scanned folder keeps its modification time (a
++        // file added, removed or renamed changes its folder's) and config.yaml
++        // and the scan list stay the same. A full scan asks the file system
++        // about every file -- on Windows one stat per file, over 250,000 for
++        // an HD pack: half a minute and more when the disk cache is cold, on
++        // every game start.
++        const auto T0 = std::chrono::steady_clock::now();
++        const bool timing = std::getenv("PSX_SCAN_TIMING") != nullptr;
++        const auto lap = [&](const char* what) { if (timing) std::fprintf(stderr, "scan %s %.0f ms\n", what, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - T0).count()); };
+         std::vector<fs::path> paths;
++        const fs::path cache_file = input / ".scan-cache";
++        const auto stamp = [&](const fs::path& f) {
++            std::error_code e;
++            const auto t = fs::last_write_time(f, e);
++            return e ? std::string("-") : std::to_string((long long)t.time_since_epoch().count());
++        };
++        std::string key = "psxrecomp-scan 1\n";
++        for (const auto& sc : scans) {
++            key += "S\t" + sc.dir.u8string();
++            for (const auto& sk : sc.skip) key += "\t" + sk.generic_u8string();
++            key += "\n";
++        }
++        key += "C\t" + config.u8string() + "\t" + stamp(config) + "\n";
++        bool from_cache = false;
++        {
++            std::ifstream cf(cache_file, std::ios::binary);
++            std::string head(key.size(), '\0');
++            if (cf && cf.read(&head[0], std::streamsize(head.size())) && head == key) {
++                std::vector<fs::path> dirs, got;
++                bool ok = true;
++                for (std::string line; ok && std::getline(cf, line);) {
++                    if (line.size() < 2 || line[1] != '\t') { ok = false; break; }
++                    if (line[0] == 'D') {
++                        const size_t t = line.find('\t', 2);
++                        if (t == std::string::npos) { ok = false; break; }
++                        dirs.push_back(fs::u8path(line.substr(t + 1)));
++                        ok = stamp(dirs.back()) == line.substr(2, t - 2);
++                    } else if (line[0] == 'F' && !dirs.empty()) {
++                        got.push_back(dirs.back() / fs::u8path(line.substr(2)));
++                    } else if (line[0] == 'E') {
++                        from_cache = ok;
++                        break;
++                    } else ok = false;
++                }
++                if (from_cache) paths.swap(got);
++            }
++        }
++        lap(from_cache ? "cache read" : "cache miss");
++        std::vector<fs::path> scanned_dirs;
++        if (!from_cache) {
+         size_t scanned = 0;
+         for (const auto& sc : scans) {
+             if (!fs::is_directory(sc.dir, ec)) {
+@@ -863,6 +914,7 @@ int duck_texture_pack_create(const char* root, DuckTexturePack** out, char* erro
+                 ec.clear();
+                 continue;
+             }
++            scanned_dirs.push_back(sc.dir);
+             for (fs::recursive_directory_iterator it(sc.dir, fs::directory_options::skip_permission_denied, ec), end;
+                  !ec && it != end; it.increment(ec)) {
+                 if (++scanned > kMaxEntries * 4) throw std::runtime_error("texture replacement directory scan limit exceeded");
+@@ -871,6 +923,7 @@ int duck_texture_pack_create(const char* root, DuckTexturePack** out, char* erro
+                     const fs::path rel = it->path().lexically_relative(sc.dir);
+                     if (std::find(sc.skip.begin(), sc.skip.end(), rel) != sc.skip.end()) { it.disable_recursion_pending(); continue; }
+                 }
++                if (it->is_directory(ec)) { if (it.depth() < 16) scanned_dirs.push_back(it->path()); continue; }
+                 if (it->is_regular_file(ec)) {
+                     const std::string name = it->path().filename().u8string();
+                     if (name.rfind("texupload-", 0) != 0 && name.rfind("texpage-", 0) != 0 && name.rfind("vram-write-", 0) != 0) continue;
+@@ -881,13 +934,48 @@ int duck_texture_pack_create(const char* root, DuckTexturePack** out, char* erro
+             }
+             if (ec) { error_text(error, capacity, "cannot scan replacement directory: " + ec.message()); return 0; }
+         }
++        }
++        lap("listed");
++        if (!from_cache) {
+         std::sort(paths.begin(), paths.end());
++        // write the cache: the folders (with their times) and each one's files
++        {
++            // in the sorted order, a D line wherever the folder changes (a
++            // folder may come back: the list is not grouped by folder), the
++            // empty folders first, so a load needs no sort
++            std::string out = key;
++            out.reserve(key.size() + paths.size() * 80);
++            std::unordered_set<std::string> listed;
++            for (const auto& f : paths) listed.insert(f.parent_path().u8string());
++            for (const auto& d : scanned_dirs)
++                if (listed.insert(d.u8string()).second) out += "D\t" + stamp(d) + "\t" + d.u8string() + "\n";
++            std::string cur;
++            for (const auto& f : paths) {
++                const std::string d = f.parent_path().u8string();
++                if (d != cur) { out += "D\t" + stamp(f.parent_path()) + "\t" + d + "\n"; cur = d; }
++                out += "F\t" + f.filename().u8string() + "\n";
++            }
++            out += "E\t\n";
++            const fs::path tmp = cache_file.u8string() + ".tmp";
++            std::error_code we;
++            {
++                std::ofstream of(tmp, std::ios::binary | std::ios::trunc);
++                if (of) of.write(out.data(), std::streamsize(out.size()));
++                if (!of) we = std::make_error_code(std::errc::io_error);
++            }
++            if (!we) fs::rename(tmp, cache_file, we);
++            if (we) fs::remove(tmp, we);
++        }
++        }
++        lap("sorted");
+         for (const auto& path : paths) {
+             DuckTextureKey k{};
+             if (duck_texture_parse_name(path.filename().u8string().c_str(), &k)) add_entry(*p, k, path);
+             else note(*p, "invalid or unsupported replacement filename");
+         }
++        lap("entries");
+         load_config(*p, config);
++        lap("config");
+         *out = p.release(); return 1;
+     } catch (const std::exception& e) { error_text(error, capacity, e.what()); return 0; }
+       catch (...) { error_text(error, capacity, "texture pack allocation failed"); return 0; }
+-- 
+2.56.1
+
