@@ -53,6 +53,7 @@ import sys
 import tarfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -157,29 +158,67 @@ def ssl_context():
 
 
 def download(url, dst, digest, report):
-    """url -> dst, checked; a verified file from an earlier run is kept."""
+    """url -> dst, checked; a verified file from an earlier run is kept.
+    An interrupted download (closed launcher, dropped connection) goes on where
+    it stopped: dst.part keeps the bytes, dst.part-sha256 says which release
+    file they belong to, and the rest is asked for with an HTTP Range."""
     if dst.exists() and sha256(dst) == digest:
         return dst
     dst.parent.mkdir(parents=True, exist_ok=True)
     part = dst.with_name(dst.name + ".part")
-    log(f"download {url}")
+    tag = dst.with_name(dst.name + ".part-sha256")
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "hercules-recompiled-hd"})
-        with urllib.request.urlopen(req, timeout=60, context=ssl_context()) as r, open(part, "wb") as f:
-            total = int(r.headers.get("Content-Length") or 0)
-            got = 0
-            while chunk := r.read(1 << 20):
-                f.write(chunk)
-                got += len(chunk)
-                if total:
-                    report(got / total)
-    except OSError as e:
-        raise Failed("network", f"{url}: {e}")
-    if sha256(part) != digest:
-        part.unlink()
-        raise Failed("download", f"{url}: checksum mismatch")
-    part.replace(dst)
-    return dst
+        same = tag.read_text().strip() == digest
+    except OSError:
+        same = False
+    if not same:                                 # bytes of another release file
+        part.unlink(missing_ok=True)
+        tag.write_text(digest)
+    fresh_tried = False
+    tries = 0
+    while True:
+        have = part.stat().st_size if part.exists() else 0
+        if have:
+            log(f"download {url} (going on at {have / 2**20:.0f} MB)")
+        else:
+            log(f"download {url}")
+            fresh_tried = True
+        headers = {"User-Agent": "hercules-recompiled-hd"}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+        got = 0
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=60, context=ssl_context()) as r:
+                if have and r.status != 206:     # no ranges here: the whole file again
+                    have = 0
+                total = have + int(r.headers.get("Content-Length") or 0)
+                with open(part, "ab" if have else "wb") as f:
+                    while chunk := r.read(1 << 20):
+                        f.write(chunk)
+                        got += len(chunk)
+                        if total:
+                            report((have + got) / total)
+                if total and have + got < total:     # the stream just ended early
+                    raise ConnectionError(f"connection closed at {(have + got) / 2**20:.0f} MB")
+        except urllib.error.HTTPError as e:
+            if not (e.code == 416 and have):     # 416: nothing left to send
+                raise Failed("network", f"{url}: {e}")
+        except OSError as e:
+            tries = 0 if got else tries + 1      # retry while bytes still come in
+            if tries < 3:
+                log(f"network: {e}; trying again")
+                time.sleep(5)
+                continue
+            raise Failed("network", f"{url}: {e}")
+        if sha256(part) == digest:
+            part.replace(dst)
+            tag.unlink(missing_ok=True)
+            return dst
+        part.unlink()                            # spoilt: once more from the start
+        if fresh_tried:
+            raise Failed("download", f"{url}: checksum mismatch")
+        log(f"{dst.name}: kept bytes did not check out, downloading it whole")
 
 
 def fetch_json(url):
