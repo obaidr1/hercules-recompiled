@@ -1,0 +1,50 @@
+format_version = 5
+id = "hercules.draw-distance"
+version = "1.0.0"
+name = "Draw Distance"
+author = "hercules decomp"
+description = "Draws the track further ahead in the levels where Hercules runs into the screen (2, 8 and 10). Only the picture changes: enemies and timing stay as they are. Uses an extra primitive buffer, so the game cannot run out of room."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "SCES-00893"
+
+[[target]]
+game_id = "SCES-00891"
+
+[[target]]
+game_id = "SCES-00892"
+
+[[target]]
+game_id = "SCES-00894"
+
+[[target]]
+game_id = "SCES-00895"
+
+[[feature]]
+id = "draw-distance"
+name = "Draw distance"
+description = "More of the track ahead in the run levels."
+group = "Visual"
+default_enabled = false
+
+[[plugin]]
+feature = "draw-distance"
+id = "hercules.draw-distance"
+
+[[option]]
+feature = "draw-distance"
+id = "factor"
+label = "Distance"
+description = "Times the level's own draw distance."
+type = "choice"
+default = "2"
+
+[[option.choice]]
+value = "2"
+label = "2x"
+
+[[option.choice]]
+value = "4"
+label = "4x"

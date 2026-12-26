@@ -184,6 +184,7 @@ const Setting kSettings[] = {
     {"crt_sim", "b", "false"}, {"crt_mask", "f", "0.5"}, {"crt_bloom", "f", "0.35"},
     {"skip_intro", "b", "true"}, {"skip_memcard", "b", "true"}, {"language", "s", ""}, {"fast_cd", "b", "true"},
     {"updates", "b", "true"}, {"frame_blend", "s", "off"}, {"ntsc_speed", "b", "true"}, {"hd_mobile", "b", "false"},
+    {"draw_distance", "s", "off"},
     {"touch_show", "b", "true"}, {"touch_size", "s", "100"}, {"touch_alpha", "s", "70"}, {"touch_pos", "s", "low"},
     {"share_events", "s", "ask"}, {"install_id", "s", ""},
 };
@@ -770,7 +771,7 @@ void write_mod_state(const Ctx& c, const fs::path& chosen, bool new_game) {
     std::string t = "format_version = 2\n";
     for (const char* p : {"hercules.hd-sprites", "psx.enhancement.hd-textures", "hercules.level-select",
                           "hercules.widescreen", "hercules.skip-intro", "psx.enhancement.cd-speed",
-                          "hercules.frame-blend", "hercules.events"})
+                          "hercules.frame-blend", "hercules.events", "hercules.draw-distance"})
         t += std::string("\n[[package]]\nid = \"") + p + "\"\n";
     auto feature = [&](const char* pkg, const char* id, bool on) {
         t += std::string("\n[[feature]]\npackage_id = \"") + pkg + "\"\nid = \"" + id + "\"\nenabled = " +
@@ -803,6 +804,10 @@ void write_mod_state(const Ctx& c, const fs::path& chosen, bool new_game) {
     const std::string blend = c.store.get("frame_blend");
     feature("hercules.frame-blend", "frame-blend", false);
     t += "\n[feature.values]\nblend = " + toml_str(blend == "adaptive" ? "adaptive" : "linear") + "\n";
+    // Track drawn further ahead in the run levels 2, 8 and 10 (issue #22).
+    const std::string dd = c.store.get("draw_distance");
+    feature("hercules.draw-distance", "draw-distance", dd == "2" || dd == "4");
+    t += "\n[feature.values]\nfactor = " + toml_str(dd == "4" ? "4" : "2") + "\n";
     write_atomic(c.game_dir / "mods" / "state.toml", t);
 }
 
@@ -1706,7 +1711,8 @@ std::vector<std::pair<std::string, std::vector<Row>>> all_pages() {
                 {"hd_levels", kOnOff},
                 {"hd_hud", kOnOff}}},
         {"gfx", {{"texture_filtering", {{"nearest", "sharp"}, {"bilinear", "soft"}, {"xbr", "=XBR"}}},
-                 {"antialiasing", kOnOff}, {"perspective_texturing", kOnOff}, {"geometry_correction", kOnOff}}},
+                 {"antialiasing", kOnOff}, {"perspective_texturing", kOnOff}, {"geometry_correction", kOnOff},
+                 {"draw_distance", {{"off", "off"}, {"2", "=2X"}, {"4", "=4X"}}}}},
         {"filter", {{"crt_sim", kOnOff}, {"crt_mask", pct({0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1})},
                     {"crt_bloom", pct({0, 0.1, 0.2, 0.3, 0.35, 0.4, 0.5, 0.6, 0.8, 1})}, {"scanlines", kOnOff},
                     {"scanline_strength", pct({0.1, 0.2, 0.3, 0.35, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1})},
