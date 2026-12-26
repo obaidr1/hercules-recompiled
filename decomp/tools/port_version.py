@@ -86,6 +86,13 @@ SYMBOLS = [
     ("TI_PASSWORD", "title", "data", 0x8007BD44),
     # hercules_ntsc_speed.c: SsSetTickMode's PAL store of 50 ticks/s
     ("SND_TICK_PAL_SITE", "main", "code", 0x800211E8),
+    # hercules_draw_distance.c: ENGINE3 run levels (2, 8, 10): segments drawn
+    # ahead and the per-frame primitive buffer (docs/HANDOFF.md, issue #22)
+    ("E3_DRAW_SEGS", "engine3", "data", 0x800670D7),
+    ("E3_PRIM_BASE", "engine3", "data", 0x80068348),
+    ("E3_PRIM_PTR", "engine3", "data", 0x80068354),
+    ("E3_PRIM_RESET_SITE", "engine3", "code", 0x80038D8C),
+    ("E3_PRIM_FRAME_SITE", "engine3", "code", 0x8003FDBC),
     # hercules_widescreen.c: HUD helpers, backdrop column loops
     ("E1_HUD_SITE", "engine1", "code", 0x8004A050),
     ("E1_HUD_CHECK_SITE", "engine1", "code", 0x80049FE8),
@@ -124,7 +131,8 @@ TOML_LISTS = {
                               ("engine1", 0x8003D3B0), ("engine1", 0x8003D420), ("engine1", 0x8003D4AC),
                               ("engine1", 0x8003D5F4), ("engine3", 0x8003C27C), ("engine3", 0x8003C2EC),
                               ("engine3", 0x8003C378), ("engine3", 0x8003C4C0), ("main", 0x800211E8),
-                              ("engine1", 0x8004550C), ("engine1", 0x800455BC), ("engine1", 0x800455C8)],
+                              ("engine1", 0x8004550C), ("engine1", 0x800455BC), ("engine1", 0x800455C8),
+                              ("engine3", 0x80038D8C), ("engine3", 0x8003FDBC)],
     "screen_x_sites": [("engine1", 0x800461C0), ("engine1", 0x80046850),
                        ("engine1", 0x8003E6C8), ("engine3", 0x8003DAA8)],
     "slti_sites": [("engine1", 0x80046260), ("engine3", 0x80042FE4), ("engine3", 0x800432C4),
